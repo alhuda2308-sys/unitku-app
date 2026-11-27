@@ -363,8 +363,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   /** Perpanjang kontrak / ubah deposit. opts.recordIncome = true HANYA dari
-   *  aksi "Perpanjang Sewa" (pembayaran periode baru) — server mencatat
-   *  pemasukan ke Buku Kas (siklus × harga sewa) dan mengembalikan entrinya
+   *  aksi "Perpanjang Sewa" (pembayaran periode baru) — server menerbitkan
+   *  invoice LUNAS per siklus periode baru (kwitansi siap di Tagihan &
+   *  Invoice) dan mencatat pemasukan per invoice ke Buku Kas (tanggal hari
+   *  ini, periode siklus di deskripsi) — invoices & cashEntries dikembalikan
    *  utk digabung ke state tanpa reload. Konfirmasi "Perpanjang Masa Kontrak"
    *  pasca-Tandai Lunas TIDAK mengirim flag ini — pemasukannya sudah tercatat
    *  oleh PATCH /api/invoices (anti-dobel). */
@@ -373,7 +375,14 @@ export const api = {
     contractEnd: string,
     opts?: { deposit?: number; recordIncome?: boolean },
   ) =>
-    request<{ room: ClientRoom; cashEntry?: ClientCashEntry }>("/api/tenants", {
+    request<{
+      room: ClientRoom;
+      cashEntry?: ClientCashEntry;
+      /** Semua entri kas yang lahir dari perpanjangan (per invoice) */
+      cashEntries?: ClientCashEntry[];
+      /** Invoice lunas per periode siklus baru — kwitansi Tagihan & Invoice */
+      invoices?: ClientInvoice[];
+    }>("/api/tenants", {
       method: "PATCH",
       body: JSON.stringify({
         roomId,

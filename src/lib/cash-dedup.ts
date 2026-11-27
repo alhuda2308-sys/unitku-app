@@ -37,6 +37,11 @@
 //         "(Sewa 12 Nov 2026)") sah memiliki beberapa pembayaran dalam satu
 //         bulan kalender → tidak digulung per bulan (dedup teks lama);
 //       - entri tanpa kunci kamar & tanpa periode → dedup teks lama.
+//   • JAMINAN ANTAR-BULAN (laporan pemilik: perpanjangan Des 2026 "hilang"):
+//     kunci dedup SELALU memuat PERIODE BULAN — pembayaran perpanjangan utk
+//     bulan berikutnya (Kamar 10 + Des 2026) TIDAK mungkin menabrak/meniadakan
+//     pembayaran bulan berjalan (Kamar 10 + Nov 2026) walau keduanya diterima
+//     di bulan yang sama; masing-masing tampil di bulan periode-nya.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { MONTH_NAMES } from "./kost-data";
@@ -66,6 +71,8 @@ function monthKeyFromSort(dateSort: number): string {
  *   "Pembayaran sewa Kamar 08 - X (Sewa Okt 2026)"        → ["2026-10"]
  *   "Perpanjangan sewa Kamar 08 - X (Periode Nov 2026)"   → ["2026-11"]
  *   "… (Periode Okt 2026 – Des 2026)"                     → 2026-10 … 2026-12
+ *   "… (Periode Okt 2026 – Nov 2026 – Des 2026)"          → 2026-10 … 2026-12
+ *     (rantai N siklus — format fallback agregat lama sebelum dirapikan)
  *   "… (Sewa 12 Nov 2026)"  (siklus Mingguan/Harian)      → ["2026-11"]
  * Rentang dibuka penuh (inklusif, batas 36 bulan demi sanity). Tanpa match →
  * [] — pemanggil fallback ke bulan tanggal entri (dateSort).
@@ -74,28 +81,30 @@ export function periodMonthsFromDescription(description: string): string[] {
   if (!description) return [];
   const months = new Set<string>();
   const re =
-    /\((?:Sewa|Periode)\s+((?:\d{1,2}\s+)?[A-Za-z]+\s+\d{4})(?:\s*[–—-]\s*((?:\d{1,2}\s+)?[A-Za-z]+\s+\d{4}))?\s*\)/gi;
+    /\((?:Sewa|Periode)\s+((?:(?:\d{1,2}\s+)?[A-Za-z]+\s+\d{4})(?:\s*[–—-]\s*(?:\d{1,2}\s+)?[A-Za-z]+\s+\d{4})*)\s*\)/gi;
   for (const match of description.matchAll(re)) {
-    const start = monthKeyFromToken(match[1]);
-    if (!start) continue;
-    months.add(start);
-    if (match[2]) {
-      const end = monthKeyFromToken(match[2]);
-      if (!end || end <= start) continue;
-      const [sy, sm] = start.split("-").map(Number);
-      const [ey, em] = end.split("-").map(Number);
-      let cursorY = sy;
-      let cursorM = sm;
-      let guard = 0;
-      while ((cursorY < ey || (cursorY === ey && cursorM <= em)) && guard < 36) {
-        months.add(`${cursorY}-${String(cursorM).padStart(2, "0")}`);
-        cursorM += 1;
-        if (cursorM > 12) {
-          cursorM = 1;
-          cursorY += 1;
-        }
-        guard += 1;
+    // Rantai N token tanggal "A – B – C" → uraikan tiap token; rentang penuh
+    // dari token TERAWAL s.d. TERAKHIR diisi (inklusif, guard 36 bulan).
+    const keys = match[1]
+      .split(/\s*[–—-]\s*/)
+      .map((token) => monthKeyFromToken(token))
+      .filter((k): k is string => !!k);
+    if (keys.length === 0) continue;
+    const start = keys.reduce((a, b) => (b < a ? b : a));
+    const end = keys.reduce((a, b) => (b > a ? b : a));
+    const [sy, sm] = start.split("-").map(Number);
+    const [ey, em] = end.split("-").map(Number);
+    let cursorY = sy;
+    let cursorM = sm;
+    let guard = 0;
+    while ((cursorY < ey || (cursorY === ey && cursorM <= em)) && guard < 36) {
+      months.add(`${cursorY}-${String(cursorM).padStart(2, "0")}`);
+      cursorM += 1;
+      if (cursorM > 12) {
+        cursorM = 1;
+        cursorY += 1;
       }
+      guard += 1;
     }
   }
   return [...months].sort();
@@ -202,6 +211,40 @@ export function rentalPrimaryMonthOf(e: {
   const months = periodMonthsFromDescription(e.description);
   if (months.length > 0) return months[0];
   return monthKeyFromSort(e.dateSort);
+}
+
+/**
+ * Label badge "Periode …" utk baris Buku Kas — menjelaskan pembayaran sewa
+ * OTOMATIS yang periodenya TIDAK sama dengan bulan tanggal kasnya:
+ *   • perpanjangan dibayar jauh sebelum jatuh tempo (kas masuk 27 Nov utk
+ *     periode Des 2026) → badge "Periode Des 2026" — pemilik tetap melihat
+ *     uang yang diterima hari ini tanpa salah paham periode tagihannya;
+ *   • perpanjangan multi-siklus → "Periode Des 2026 – Feb 2027".
+ * null = tanpa badge (bukan pemasukan sewa otomatis, tanpa periode di
+ * deskripsi, atau periode tunggal yang sama dgn bulan tanggal kas).
+ */
+export function rentalPeriodBadgeLabel(e: {
+  id: string;
+  type: string;
+  category: string;
+  description: string;
+  dateSort: number;
+}): string | null {
+  if (!isAutoRentalEntry(e)) return null;
+  const months = periodMonthsFromDescription(e.description);
+  if (months.length === 0) return null;
+  const entryMonth = monthKeyFromSort(e.dateSort);
+  if (months.length === 1 && months[0] === entryMonth) return null;
+  const shortOf = (key: string) => {
+    const [y, m] = key.split("-").map(Number);
+    if (!y || !m) return key;
+    return `${MONTH_NAMES[m - 1]} ${y}`;
+  };
+  const span =
+    months.length === 1
+      ? shortOf(months[0])
+      : `${shortOf(months[0])} – ${shortOf(months[months.length - 1])}`;
+  return `Periode ${span}`;
 }
 
 /** id entri yang DIHILANGKAN dari tampilan karena dobel terdeteksi. */

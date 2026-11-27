@@ -6,8 +6,10 @@
 //         dan menerbitkan invoice pertama (status lunas) beserta rinciannya.
 //         Pembayaran pertama = pemasukan → otomatis tercatat di Buku Kas.
 // PATCH : perbarui data penyewa/kontrak — perpanjang endDate, ubah deposit;
-//         perpanjangan dgn flag recordIncome (= pembayaran periode baru) ikut
-//         dicatat sebagai pemasukan Buku Kas (siklus × harga sewa)
+//         perpanjangan dgn flag recordIncome (= pembayaran periode baru)
+//         menerbitkan invoice LUNAS per siklus periode baru (kwitansi siap
+//         di Tagihan & Invoice, paidAt = hari aksi) dan mencatat pemasukan
+//         per invoice ke Buku Kas (siklus × harga sewa, tanggal hari ini)
 // DELETE: check-out penyewa (?roomId=…) — kamar dikosongkan, kontrak dilepas;
 //         riwayat tagihan dipertahankan sebagai arsip
 // ─────────────────────────────────────────────────────────────────────────────
@@ -22,7 +24,7 @@ import { getAuthUser } from "@/lib/auth/server";
 import { getOwnedPropertyIds, unauthorized } from "@/lib/auth/ownership";
 import { MONTH_NAMES, newPortalToken, parseDateLabel, addMonths, diffNights, formatDateLabel, wibDateLabel, wibMidnight } from "@/lib/kost-data";
 import { dateSortFromLabel } from "@/lib/kost-cashflow";
-import { periodKeyOf, periodShortLabel } from "@/lib/kost-invoices";
+import { periodKeyOf, periodLabelFromKey, periodShortLabel } from "@/lib/kost-invoices";
 import { advanceOneCycle } from "@/lib/room-status";
 
 export const dynamic = "force-dynamic";
@@ -499,70 +501,205 @@ export async function PATCH(request: NextRequest) {
       await db.tenant.update({ where: { roomId }, data: tenantData });
     }
 
-    // ── Perpanjangan sewa = pembayaran periode baru → Buku Kas ──────────────
-    // WAJIB setiap aksi "Perpanjang Sewa": satu entri pemasukan baru per
-    // perpanjangan — type masuk, kategori "Sewa Kamar", nominal = jumlah
-    // siklus yang dibayar × harga sewa, tanggal = hari aksi dilakukan (WIB).
-    // Nominal dihitung dari berapa kali penanda tempo maju dari anchor lama
-    // (nextBillingDate/contractEnd) menuju akhir kontrak baru — meliputi
-    // tunggakan sekaligus periode baru bila kamar sempat menunggak.
-    // Deskripsi kanonik: "Perpanjangan sewa Kamar 02 - Budi (Periode Nov 2026)".
+    // ── Perpanjangan sewa = pembayaran periode baru → Invoice Lunas + Buku Kas ─
+    // WAJIB setiap aksi "Perpanjang Sewa" (1 bulan maupun multi-bulan): untuk
+    // SETIAP siklus yang dibayar — dari anchor tempo lama (nextBillingDate/
+    // contractEnd) menuju akhir kontrak baru — sistem menerbitkan invoice
+    // berstatus "lunas" utk periode siklus tsb (paidAt = hari aksi) — kwitansi
+    // langsung tersedia di Tagihan & Invoice walau pembayaran terjadi jauh
+    // sebelum jatuh tempo. Pemasukan dicatat per invoice ke Buku Kas
+    // (KM-AUTO-INV-…, id deterministik → idempoten): tanggal = hari uang
+    // diterima, deskripsi menyebut PERIODE siklusnya ("(Sewa Des 2026)") agar
+    // atribusi bulan Buku Kas selaras dgn Tagihan & Invoice. Invoice periode
+    // yang sudah ada: draft/unpaid → langsung dilunasi; sudah lunas → dilewati
+    // (jangan dobelkan pemasukan). Siklus pendek (Mingguan/Harian) tetap
+    // memakai satu entri agregat legacy (KM-AUTO-RENEW-…) karena periode
+    // invoice berbasis bulan kalender.
     let cashEntryJson: ReturnType<typeof toClientCashEntry> | null = null;
+    const cashEntryJsons: ReturnType<typeof toClientCashEntry>[] = [];
+    const ensuredInvoiceJsons: ReturnType<typeof toClientInvoice>[] = [];
     if (body.recordIncome === true && newEndDate) {
-      try {
-        const anchor = room.nextBillingDate ?? room.contractEnd ?? null;
-        let cycles = 0;
-        const cycleLabels: string[] = [];
-        if (!anchor || anchor.getTime() >= newEndDate.getTime()) {
-          cycles = 1; // niat bayar eksplisit — catat minimal satu siklus
-          cycleLabels.push(periodShortLabel(periodKeyOf(anchor ?? newEndDate)));
-        } else {
-          let cursor = new Date(anchor);
-          let guard = 0;
-          while (cursor.getTime() < newEndDate.getTime() && guard < 120) {
-            // Label PERIODE siklus yang dibayar — deskripsi rentang ini yang
-            // menjadi bukti atribusi PASS 2 (perpanjangan multi-siklus menutup
-            // seluruh bulan siklusnya, mis. "(Periode Okt 2026 – Des 2026)").
-            cycleLabels.push(periodShortLabel(periodKeyOf(cursor)));
-            cursor = advanceOneCycle(cursor, room.contractDuration);
-            cycles += 1;
-            guard += 1;
-          }
-          if (cycles === 0) cycles = 1;
+      const nomor = room.nomor?.trim() || roomId;
+      const price = Math.max(0, Math.round(room.price));
+      // Tanggal jatuh tempo SETIAP siklus yang dibayar (nominal × tarif/siklus;
+      // meliputi tunggakan sekaligus periode baru bila kamar sempat menunggak).
+      const anchor = room.nextBillingDate ?? room.contractEnd ?? null;
+      const cycleDues: Date[] = [];
+      if (!anchor || anchor.getTime() >= newEndDate.getTime()) {
+        cycleDues.push(anchor ?? newEndDate); // niat bayar eksplisit — minimal satu siklus
+      } else {
+        let cursor = new Date(anchor);
+        let guard = 0;
+        while (cursor.getTime() < newEndDate.getTime() && guard < 120) {
+          cycleDues.push(new Date(cursor.getTime()));
+          cursor = advanceOneCycle(cursor, room.contractDuration);
+          guard += 1;
         }
-        const amount = Math.max(0, Math.round(room.price)) * cycles;
-        if (amount > 0) {
-          const dateLabel = wibDateLabel();
-          const entry = await db.cashEntry.create({
-            data: {
-              id: renewalCashId(roomId, newEndDate),
-              type: "masuk",
-              category: "Sewa Kamar",
-              description:
-                renewalIncomeDescription(
-                  room.nomor?.trim() || roomId,
-                  room.tenant?.name,
-                  cycleLabels.length > 0
-                    ? cycleLabels.length === 1
-                      ? cycleLabels[0]
-                      : cycleLabels.join(" – ")
-                    : null,
-                ) + (cycles > 1 ? ` · ${cycles} siklus` : ""),
-              amount,
-              entryDate: wibMidnight(),
-              dateLabel,
-              dateSort: dateSortFromLabel(dateLabel),
-              // Isolasi multi-cabang — pemasukan milik properti kamar
-              propertyId: room.propertyId,
-            },
-          });
-          cashEntryJson = toClientCashEntry(entry);
+        if (cycleDues.length === 0) cycleDues.push(new Date(anchor.getTime()));
+      }
+      /** Fallback legacy — SATU entri agregat perpanjangan (tanpa invoice):
+       *  dipakai utk siklus pendek & bila penerbitan invoice gagal total. */
+      const recordLegacyRenewEntry = async (): Promise<void> => {
+        const cycles = Math.max(1, cycleDues.length);
+        const amount = price * cycles;
+        if (amount <= 0) return;
+        const cycleLabels = cycleDues.map((due) => periodShortLabel(periodKeyOf(due)));
+        // Rentang siklus "Okt 2026 – Des 2026" (awal–akhir) — format kanonik
+        // yang terbaca periodMonthsFromDescription utk atribusi PASS 2.
+        const periodSpan =
+          cycleLabels.length === 0
+            ? null
+            : cycleLabels.length === 1
+              ? cycleLabels[0]
+              : `${cycleLabels[0]} – ${cycleLabels[cycleLabels.length - 1]}`;
+        const dateLabel = wibDateLabel();
+        const entry = await db.cashEntry.create({
+          data: {
+            id: renewalCashId(roomId, newEndDate),
+            type: "masuk",
+            category: "Sewa Kamar",
+            description:
+              renewalIncomeDescription(nomor, room.tenant?.name, periodSpan) +
+              (cycles > 1 ? ` · ${cycles} siklus` : ""),
+            amount,
+            entryDate: wibMidnight(),
+            dateLabel,
+            dateSort: dateSortFromLabel(dateLabel),
+            // Isolasi multi-cabang — pemasukan milik properti kamar
+            propertyId: room.propertyId,
+          },
+        });
+        const json = toClientCashEntry(entry);
+        cashEntryJsons.push(json);
+        if (!cashEntryJson) cashEntryJson = json;
+      };
+
+      try {
+        const shortCycle =
+          room.contractDuration === "Mingguan" || room.contractDuration === "Harian";
+        if (shortCycle || price <= 0) {
+          await recordLegacyRenewEntry();
+        } else {
+          // Satu invoice per PERIODE siklus (@@unique roomId+periodKey) — dua
+          // siklus pada bulan kalender yang sama cukup satu invoice.
+          const now = new Date();
+          const seenPeriods = new Set<string>();
+          let ensuredAny = false;
+          let allAlreadyPaid = true;
+          for (const due of cycleDues) {
+            const periodKey = periodKeyOf(due);
+            if (seenPeriods.has(periodKey)) continue;
+            seenPeriods.add(periodKey);
+            const existing = await db.invoice.findUnique({
+              where: { roomId_periodKey: { roomId, periodKey } },
+              include: { lines: true },
+            });
+            if (existing?.status === "lunas") continue; // periode sudah terbayar — anti-dobel
+            allAlreadyPaid = false;
+            const invoice = existing
+              ? // Tagihan periode itu sudah ada (belumBayar/verifikasi/
+                // menunggak) → langsung dilunasi; kwitansi memakai rincian yang
+                // sudah ada (Sewa Pokok + add-on dari generator).
+                await db.invoice.update({
+                  where: { id: existing.id },
+                  data: { status: "lunas", paidAt: now, dayOffset: null },
+                  include: { lines: true },
+                })
+              : await (async () => {
+                  const baseInvoiceId = `#INV-${periodKey.replace("-", "")}-${nomor}`;
+                  let invoiceId = baseInvoiceId;
+                  let seq = 2;
+                  while (
+                    await db.invoice.findUnique({ where: { id: invoiceId }, select: { id: true } })
+                  ) {
+                    invoiceId = `${baseInvoiceId}-${seq}`;
+                    seq += 1;
+                  }
+                  return db.invoice.create({
+                    data: {
+                      id: invoiceId,
+                      roomId,
+                      // Isolasi multi-cabang — tagihan terikat properti kamar
+                      propertyId: room.propertyId,
+                      tenantName: room.tenant?.name ?? null,
+                      tenantPhone: room.tenant?.phone ?? null,
+                      roomType: room.type,
+                      periodLabel: periodLabelFromKey(periodKey),
+                      periodKey,
+                      dueDate: due,
+                      status: "lunas",
+                      dayOffset: null,
+                      // Tanggal bayar = HARI INI (uang diterima saat aksi
+                      // perpanjang) — kwitansi jujur walau dibayar jauh
+                      // sebelum jatuh tempo periode tsb.
+                      paidAt: now,
+                      total: price,
+                      lines: { create: [{ label: "Sewa Kamar", amount: price }] },
+                    },
+                    include: { lines: true },
+                  });
+                })();
+            ensuredInvoiceJsons.push(toClientInvoice(invoice, nomor));
+            ensuredAny = true;
+            // Pemasukan per invoice — id deterministik KM-AUTO-INV-<invoiceId>
+            // → retry/tandai-lunas ulang/self-heal tidak pernah mendobelkan.
+            try {
+              const dateLabel = wibDateLabel();
+              const entry = await db.cashEntry.create({
+                data: {
+                  id: autoCashId(invoice.id),
+                  type: "masuk",
+                  category: "Sewa Kamar",
+                  description: rentalIncomeDescription(nomor, room.tenant?.name, invoice.periodKey),
+                  amount: invoice.total,
+                  entryDate: wibMidnight(),
+                  dateLabel,
+                  dateSort: dateSortFromLabel(dateLabel),
+                  propertyId: room.propertyId,
+                },
+              });
+              const json = toClientCashEntry(entry);
+              cashEntryJsons.push(json);
+              if (!cashEntryJson) cashEntryJson = json;
+            } catch (err) {
+              if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+                console.log("[api/tenants] pemasukan invoice", invoice.id, "sudah tercatat di kas");
+              } else {
+                // Self-heal GET /api/cash (PASS 1) mem-backfill entri invoice
+                // lunas ini otomatis — pelunasan tidak digagalkan.
+                console.error("[api/tenants] pencatatan kas invoice perpanjangan gagal:", err);
+              }
+            }
+          }
+          if (ensuredAny) {
+            // Pembayaran periode terbayar → pill kamar kembali hijau (derive
+            // dinamis room-status-sync tetap menaikkan alarm bila siklus
+            // berikutnya benar-benar lewat tempo).
+            await db.room
+              .update({ where: { id: roomId }, data: { status: "lunas" } })
+              .catch(() => null);
+          } else if (!allAlreadyPaid) {
+            // Tidak ada invoice yang berhasil dipastikan padahal ada periode
+            // belum lunas → fallback entri agregat legacy.
+            await recordLegacyRenewEntry();
+          }
+          // allAlreadyPaid = semua periode siklus ternyata sudah lunas →
+          // tidak ada pemasukan baru yang layak dicatat (anti-dobel).
         }
       } catch (err) {
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
           console.log("[api/tenants] pemasukan perpanjangan kamar", roomId, "sudah tercatat di kas");
         } else {
-          console.error("[api/tenants] pencatatan kas perpanjangan gagal (diabaikan):", err);
+          console.error("[api/tenants] pencatatan perpanjangan gagal (diabaikan):", err);
+          // Fallback terakhir HANYA bila belum ada satu pun invoice/entri yang
+          // berhasil — menghindari pendobelan dengan entri per-invoice.
+          if (ensuredInvoiceJsons.length === 0 && cashEntryJsons.length === 0) {
+            try {
+              await recordLegacyRenewEntry();
+            } catch (err2) {
+              console.error("[api/tenants] fallback entri perpanjangan juga gagal:", err2);
+            }
+          }
         }
       }
     }
@@ -574,6 +711,10 @@ export async function PATCH(request: NextRequest) {
     return NextResponse.json({
       room: toClientRoom(updated),
       ...(cashEntryJson ? { cashEntry: cashEntryJson } : {}),
+      ...(cashEntryJsons.length > 0 ? { cashEntries: cashEntryJsons } : {}),
+      // Invoice lunas hasil perpanjangan — kwitansi langsung muncul di
+      // Tagihan & Invoice tanpa reload (frontend menggabungkan ke state).
+      ...(ensuredInvoiceJsons.length > 0 ? { invoices: ensuredInvoiceJsons } : {}),
     });
   } catch (err) {
     console.error("[api/tenants PATCH]", err);

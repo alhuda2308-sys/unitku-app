@@ -85,7 +85,11 @@ import {
   type PeriodKind,
   type PeriodRange,
 } from "@/lib/cash-period";
-import { applyRentalIncomeDedup, rentalPrimaryMonthOf } from "@/lib/cash-dedup";
+import {
+  applyRentalIncomeDedup,
+  rentalPeriodBadgeLabel,
+  rentalPrimaryMonthOf,
+} from "@/lib/cash-dedup";
 import { formatDateLabel, formatIDR, MONTH_NAMES, todayISO } from "@/lib/kost-data";
 import type { StaffAccessRole } from "@/lib/staff-access";
 import { cn } from "@/lib/utils";
@@ -158,6 +162,27 @@ function SourceChip({ source }: { source?: string }) {
         <Banknote className="size-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
       )}
       {source}
+    </span>
+  );
+}
+
+/** Badge "Periode Des 2026" — penanda kecil utk pemasukan sewa OTOMATIS yang
+ *  periodenya berbeda dari bulan tanggal kasnya: perpanjangan dibayar jauh
+ *  sebelum jatuh tempo (kas masuk Nov utk periode Des) atau tagihan lunas
+ *  telat (periode Okt, kas Nov). Pemilik tetap melihat uang yang diterima
+ *  hari ini TANPA salah menafsirkan periode tagihannya. */
+function PeriodBadge({ entry, className }: { entry: CashEntry; className?: string }) {
+  const label = rentalPeriodBadgeLabel(entry);
+  if (!label) return null;
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center whitespace-nowrap rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-amber-700",
+        className,
+      )}
+      title={`Pembayaran untuk ${label.toLowerCase()} — uang diterima ${entry.dateLabel}`}
+    >
+      {label}
     </span>
   );
 }
@@ -245,14 +270,34 @@ export function KasView({
    *  sama persis dgn angka "Sudah Diterima" Tagihan periode yang sama (kecuali
    *  ada catatan pemasukan manual pemilik). Tanggal riil tetap tampil per
    *  baris utk verifikasi. Rentang hari-granular (Hari Ini/7 Hari/Kustom)
-   *  tetap berbasis tanggal kas. */
+   *  tetap berbasis tanggal kas.
+   *
+   *  PENGECUALIAN PEMBAYARAN DI MUKA (laporan pemilik: perpanjangan jauh
+   *  sebelum jatuh tempo "tidak muncul"): pembayaran utk PERIODE BULAN
+   *  BERIKUTNYA (periode > bulan kas diterima) TETAP tampil di bulan kas
+   *  diterima — uang riil yang masuk bulan itu — dgn badge "Periode …" yang
+   *  menjelaskan periode tagihannya; di bulan periode-nya juga tetap tampil
+   *  (rekonsiliasi dgn Tagihan tetap utuh). Pembayaran TELAT (periode < bulan
+   *  kas) tetap hanya di bulan periode-nya sesuai atribusi di atas. */
   const periodEntries = useMemo(() => {
     const { startSort, endSort } = periodSortBounds(period);
     const monthBounds = periodMonthBounds(period);
     return dedupedEntries
       .filter((e) => {
         if (monthBounds) {
-          const m = rentalPrimaryMonthOf(e) ?? monthKeyOfSort(e.dateSort);
+          const attributed = rentalPrimaryMonthOf(e);
+          if (attributed) {
+            if (attributed >= monthBounds.start && attributed <= monthBounds.end) return true;
+            // Bayar di muka — kas diterima di bulan rentang utk periode
+            // berikutnya → tetap tampil di bulan diterima (badge "Periode …")
+            const received = monthKeyOfSort(e.dateSort);
+            return (
+              received >= monthBounds.start &&
+              received <= monthBounds.end &&
+              attributed > received
+            );
+          }
+          const m = monthKeyOfSort(e.dateSort);
           return m >= monthBounds.start && m <= monthBounds.end;
         }
         return (
@@ -761,8 +806,11 @@ export function KasView({
                 <td className="max-w-[220px] truncate px-3 py-2 text-[12.5px] font-medium text-zinc-800">
                   {e.category}
                 </td>
-                <td className="max-w-[300px] truncate px-3 py-2 text-[12.5px] text-zinc-600">
-                  {e.description}
+                <td className="max-w-[300px] px-3 py-2 text-[12.5px] text-zinc-600">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate">{e.description}</span>
+                    <PeriodBadge entry={e} />
+                  </div>
                 </td>
                 <td
                   className={cn(
@@ -885,6 +933,7 @@ export function KasView({
                   </p>
                   <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="text-[11px] font-medium tabular-nums text-zinc-600">{e.dateLabel}</span>
+                    <PeriodBadge entry={e} />
                     <SourceChip source={e.source} />
                   </div>
                 </div>
@@ -1151,7 +1200,10 @@ export function KasView({
                     <td className="whitespace-nowrap py-1.5 pr-2 tabular-nums">{e.dateLabel}</td>
                     <td className="py-1.5 pr-2">{e.type === "masuk" ? "Masuk" : "Keluar"}</td>
                     <td className="py-1.5 pr-2">{e.category}</td>
-                    <td className="py-1.5 pr-2">{e.description}</td>
+                    <td className="py-1.5 pr-2">
+                      {e.description}
+                      <PeriodBadge entry={e} className="ml-1 align-middle" />
+                    </td>
                     <td className="py-1.5 pr-2">{e.source ?? "Kas Tunai"}</td>
                     <td className="whitespace-nowrap py-1.5 text-right tabular-nums">
                       {e.type === "masuk" ? "+" : "−"}
