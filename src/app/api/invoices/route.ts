@@ -33,7 +33,7 @@ import {
   unauthorized,
 } from "@/lib/auth/ownership";
 import { MONTH_NAMES, wibDateLabel, wibMidnight } from "@/lib/kost-data";
-import { autoCashId, rentalIncomeDescription } from "@/lib/server/cash-sync";
+import { autoCashId, rentalIncomeDescription, syncMissingRenewInvoices } from "@/lib/server/cash-sync";
 import { advanceOneCycle } from "@/lib/room-status";
 import { dateSortFromLabel } from "@/lib/kost-cashflow";
 import { periodKeyOf, periodLabelFromKey, periodShortLabel } from "@/lib/kost-invoices";
@@ -60,6 +60,13 @@ export async function GET(request: NextRequest) {
       user,
       request.nextUrl.searchParams.get("propertyId")?.trim() || null,
     );
+    // SELF-HEAL Tagihan & Invoice — backfill KWITANSI perpanjangan lama: entri
+    // kas KM-AUTO-RENEW-… (perpanjangan versi lama/fallback tanpa invoice)
+    // dibuatkan pasangan invoice berstatus "Lunas" (paidAt = tanggal kas) —
+    // transaksi seperti Kamar 10 yang diperpanjang sebelum fitur ini langsung
+    // muncul di sini & kwitansinya siap dicetak/dikirim. Idempoten & fail-open;
+    // entri kas TIDAK ditambah (pemasukan sudah tercatat — anti-dobel).
+    await syncMissingRenewInvoices(scope);
     // Filter kolom LANGSUNG propertyId (tanpa join room) — kolom di-backfill
     // otomatis oleh self-heal sehingga seluruh baris terisi.
     const invoices = await db.invoice.findMany({

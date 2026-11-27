@@ -31,7 +31,7 @@ import { toClientCashEntry } from "@/lib/server/mappers";
 import { applyRentalIncomeDedup } from "@/lib/cash-dedup";
 import { getAuthUser } from "@/lib/auth/server";
 import { resolveOwnedPropertyScopeLenient, unauthorized } from "@/lib/auth/ownership";
-import { syncMissingRentalIncome } from "@/lib/server/cash-sync";
+import { syncMissingRenewInvoices, syncMissingRentalIncome } from "@/lib/server/cash-sync";
 
 export const dynamic = "force-dynamic";
 
@@ -58,6 +58,10 @@ export async function POST(request: NextRequest) {
     const fromRaw = request.nextUrl.searchParams.get("from");
     const toRaw = request.nextUrl.searchParams.get("to");
     const explicit = fromRaw !== null || toRaw !== null;
+    // Backfill kwitansi perpanjangan lama dulu (KM-AUTO-RENEW-… tanpa invoice
+    // → invoice "Lunas" di Tagihan & Invoice; entri kas tidak ditambah), lalu
+    // sinkron pemasukan sewa — keduanya idempoten, tombol aman ditekan berulang.
+    await syncMissingRenewInvoices(scope);
     const result = await syncMissingRentalIncome(
       scope,
       explicit ? { fromISO: isoParam(fromRaw), toISO: isoParam(toRaw) } : undefined,

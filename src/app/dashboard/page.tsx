@@ -67,6 +67,7 @@ import { RoomAddModal } from "@/components/kost/room-add-modal";
 import { RoomManageModal, type RoomPatch } from "@/components/kost/room-manage-modal";
 import { AdGeneratorModal } from "@/components/kost/ad-generator-modal";
 import { RenewDialog } from "@/components/kost/renew-dialog";
+import { ReceiptPreviewModal } from "@/components/kost/receipt-preview-modal";
 import type { CheckoutPayload } from "@/components/kost/checkout-dialog";
 import type { ExpenseDraft } from "@/components/kost/expense-modal";
 import type { IncomeDraft } from "@/components/kost/income-modal";
@@ -347,6 +348,11 @@ export default function IndoKostPage() {
    *  yang kontraknya sedang diperpanjang; modal menerima data kamar+penyewa
    *  otomatis dari objek kamar aktif. */
   const [renewCardRoomId, setRenewCardRoomId] = useState<string | null>(null);
+  /** Kwitansi Lunas hasil Perpanjang Sewa — modal pratinjau LANGSUNG terbuka
+   *  setelah "Simpan Perpanjangan" sukses (invoice lunas otomatis terbit):
+   *  pemilik langsung bisa Cetak/Simpan PDF & Kirim via WA tanpa berpindah ke
+   *  Tagihan & Invoice. Null = tutup. */
+  const [renewReceipt, setRenewReceipt] = useState<Invoice | null>(null);
   // Pengaturan global — sumber kebenaran: localStorage (useSyncExternalStore), persist otomatis
   const settings = useSyncExternalStore(subscribeSettings, getSettingsSnapshot, getServerSettingsSnapshot);
   const [settingsTab, setSettingsTab] = useState("profil-saya");
@@ -2153,6 +2159,9 @@ export default function IndoKostPage() {
                 ),
             ),
           ]);
+          // Kwitansi Lunas periode pertama langsung tampil — cetak / kirim WA
+          // tanpa pindah halaman (cermin perilaku akun riil).
+          if (newInvoices.length > 0) setRenewReceipt(newInvoices[0]);
           // Pemasukan per invoice — tanggal hari ini, periode di deskripsi;
           // id = autoCashId(invoice.id) persis server (cermin idempoten)
           updateCashEntries((prev) => [
@@ -2175,7 +2184,7 @@ export default function IndoKostPage() {
         description: `${room.tenant?.name} · kontrak berakhir ${newEndDate}${
           renewAmount > 0
             ? ` · pemasukan ${formatIDR(renewAmount)} tercatat di Buku Kas${
-                renewShortCycle ? "" : " · kwitansi Lunas tersedia di Tagihan & Invoice"
+                renewShortCycle ? "" : " · kwitansi Lunas terbuka — siap dicetak / dikirim via WA"
               }`
             : ""
         } · tersimpan di sesi demo — dapatkan Lisensi Seumur Hidup agar data tersimpan permanen di cloud.`,
@@ -2198,6 +2207,9 @@ export default function IndoKostPage() {
                 ),
             ),
           ]);
+          // Modal pratinjau kwitansi Lunas langsung terbuka — pemilik mencetak
+          // atau mengirim via WA seketika, tanpa berpindah ke Tagihan & Invoice.
+          setRenewReceipt(invoices[0]);
         }
         // Pemasukan periode baru tercatat server → gabung tanpa reload. Bila
         // pencatatan gagal saat itu, self-heal GET /api/cash mem-backfill.
@@ -2212,7 +2224,7 @@ export default function IndoKostPage() {
             paidEntry
               ? ` · pemasukan ${formatIDR(paidEntry.amount)} tercatat di Buku Kas${
                   invoices && invoices.length > 0
-                    ? " · kwitansi Lunas tersedia di Tagihan & Invoice"
+                    ? " · kwitansi Lunas terbuka — siap dicetak / dikirim via WA"
                     : ""
                 }`
               : ""
@@ -4039,6 +4051,22 @@ export default function IndoKostPage() {
           if (!o) setRenewCardRoomId(null);
         }}
         onSubmit={(room, end, dur) => handleRenew(room, end, dur)}
+      />
+
+      {/* ── Kwitansi Lunas Perpanjangan Sewa ─────────────────────────────────
+          Langsung terbuka setelah "Simpan Perpanjangan" sukses (backend WAJIB
+          menerbitkan invoice Lunas utk periode baru; demo memirror perilaku
+          itu). Pemilik langsung mencetak / menyimpan PDF atau mengirim
+          kwitansi via WA — tanpa berpindah ke Tagihan & Invoice. */}
+      <ReceiptPreviewModal
+        invoice={renewReceipt}
+        open={renewReceipt !== null}
+        onOpenChange={(o) => {
+          if (!o) setRenewReceipt(null);
+        }}
+        propertyName={property}
+        ownerName={settings.owner.nama}
+        context={renewReceipt ? waBillingContext(renewReceipt) : null}
       />
 
       {/* Kebab delete confirmation */}

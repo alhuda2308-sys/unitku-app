@@ -138,8 +138,10 @@ function isAutoRentalEntry(e: Pick<DedupableEntry, "id" | "type" | "category">):
 
 /** Slug roomId dari id backfill/perpanjangan — KM-ROOMSYNC-<slug>,
  *  KM-ROOMSYNC2-<slug>-<yyyyMMdd>, KM-AUTO-RENEW-<slug>-<yyyyMMdd>.
- *  KM-AUTO-INV-… memuat id INVOICE (bukan kamar) → tidak cocok → null. */
-function roomSlugFromId(id: string): string | null {
+ *  KM-AUTO-INV-… memuat id INVOICE (bukan kamar) → tidak cocok → null.
+ *  Diekspor juga utk server (cash-sync.ts): mengenali PASANGAN entri kas
+ *  perpanjangan ↔ invoice hasil backfill kwitansi (anti-dobel kas). */
+export function roomSlugFromId(id: string): string | null {
   const m = /^KM-(?:AUTO-RENEW|ROOMSYNC2?)-([A-Za-z0-9-]+?)(?:-\d{8})?$/.exec(id);
   return m ? m[1] : null;
 }
