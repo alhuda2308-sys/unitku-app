@@ -54,6 +54,9 @@ interface PenghuniViewProps {
   onUploadTenantKtp: (room: Room, ktpImage: string) => void;
   /** Hapus foto KTP oleh owner dari kartu KTP di Detail Penghuni */
   onDeleteTenantKtp?: (room: Room) => void;
+  /** Buka pratinjau kwitansi terakhir penghuni (dari kartu Kontrak & Deposit
+   *  drawer Detail Penghuni) — cetak / kirim via WA langsung. */
+  onViewLatestReceipt?: (invoice: Invoice) => void;
   /** Nama properti — tampil pada QR & tautan portal penyewa */
   propertyName: string;
   /** Tipe properti aktif — Villa/Homestay → sebutan "Tamu / Penyewa" */
@@ -274,7 +277,7 @@ function MobileTenantCard({
   );
 }
 
-export function PenghuniView({ rooms, invoices, query, onQueryChange, onRenew, onCheckout, onEditTenant, onUploadTenantKtp, onDeleteTenantKtp, propertyName, propertyType }: PenghuniViewProps) {
+export function PenghuniView({ rooms, invoices, query, onQueryChange, onRenew, onCheckout, onEditTenant, onUploadTenantKtp, onDeleteTenantKtp, onViewLatestReceipt, propertyName, propertyType }: PenghuniViewProps) {
   const [tab, setTab] = useState<DirTab>("semua");
   const [detailRoomId, setDetailRoomId] = useState<string | null>(null);
   const [renewRoomId, setRenewRoomId] = useState<string | null>(null);
@@ -576,6 +579,7 @@ export function PenghuniView({ rooms, invoices, query, onQueryChange, onRenew, o
         onEdit={(room) => setEditRoomId(room.id)}
         onUploadKtp={(room, ktpImage) => onUploadTenantKtp(room, ktpImage)}
         onDeleteKtp={(room) => onDeleteTenantKtp?.(room)}
+        onViewLatestReceipt={onViewLatestReceipt}
       />
       <RenewDialog
         key={`renew-${renewRoomId ?? "none"}-${renewRoomId !== null && renewRoom?.tenant != null}`}

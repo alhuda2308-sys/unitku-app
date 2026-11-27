@@ -3734,6 +3734,10 @@ export default function IndoKostPage() {
                 onEditTenant={handleEditTenant}
                 onUploadTenantKtp={handleUploadTenantKtp}
                 onDeleteTenantKtp={handleDeleteTenantKtp}
+                // Kwitansi terakhir (kartu Kontrak & Deposit) → pratinjau
+                // kwitansi yang sama dgn alur perpanjangan: cetak / kirim WA
+                // tanpa mencari filter bulan di Tagihan & Invoice.
+                onViewLatestReceipt={(inv) => setRenewReceipt(inv)}
                 propertyName={property}
                 propertyType={settings.propertyProfile.tipe}
               />

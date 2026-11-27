@@ -6,6 +6,7 @@ import {
   MessageCircle,
   PencilLine,
   PhoneCall,
+  ReceiptText,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
@@ -54,6 +55,10 @@ interface TenantDetailDrawerProps {
   /** Hapus foto KTP oleh owner (tombol "Hapus" di kartu KTP) — ktpImage
    *  dikosongkan di database, kartu kembali ke keadaan kosong. */
   onDeleteKtp?: (room: Room) => Promise<void> | void;
+  /** Buka pratinjau kwitansi terakhir penghuni ini (invoice lunas termbaru)
+   *  — pemilik langsung mencetak / mengirim via WA tanpa mencari-cari filter
+   *  bulan di menu Tagihan & Invoice. */
+  onViewLatestReceipt?: (invoice: Invoice) => void;
 }
 
 function SectionCard({ title, children }: { title: string; children: React.ReactNode }) {
@@ -78,8 +83,18 @@ function InfoRow({ label, children }: { label: string; children: React.ReactNode
   );
 }
 
-export function TenantDetailDrawer({ room, open, onOpenChange, onRenew, onCheckout, invoices, propertyName, onEdit, onUploadKtp, onDeleteKtp }: TenantDetailDrawerProps) {
+export function TenantDetailDrawer({ room, open, onOpenChange, onRenew, onCheckout, invoices, propertyName, onEdit, onUploadKtp, onDeleteKtp, onViewLatestReceipt }: TenantDetailDrawerProps) {
   const history = room ? invoices.filter((i) => i.roomId === room.id) : [];
+  // Kwitansi terakhir — invoice LUNAS termbaru kamar ini (urut periode, lalu
+  // tanggal bayar). Backfill self-heal (#INV-…-SYNC) ikut masuk di sini.
+  const lastPaidReceipt =
+    history
+      .filter((i) => i.status === "lunas")
+      .sort(
+        (a, b) =>
+          b.periodKey.localeCompare(a.periodKey) ||
+          (b.paidAt ?? "").localeCompare(a.paidAt ?? ""),
+      )[0] ?? null;
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -276,6 +291,31 @@ export function TenantDetailDrawer({ room, open, onOpenChange, onRenew, onChecko
                       )}
                     </span>
                   </InfoRow>
+                  {/* Kwitansi terakhir — akses langsung ke kwitansi lunas
+                      termbaru (termasuk hasil backfill perpanjangan): buka
+                      pratinjau → cetak / kirim via WA tanpa pindah menu. */}
+                  {lastPaidReceipt && onViewLatestReceipt && (
+                    <button
+                      type="button"
+                      onClick={() => onViewLatestReceipt(lastPaidReceipt)}
+                      className="flex w-full items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-left transition-colors hover:bg-emerald-50"
+                      aria-label="Buka pratinjau kwitansi terakhir penghuni ini"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <ReceiptText
+                          className="size-3.5 shrink-0 text-emerald-600"
+                          strokeWidth={1.75}
+                          aria-hidden="true"
+                        />
+                        <span className="text-[12.5px] font-semibold text-emerald-800">
+                          Lihat Kwitansi Terakhir
+                        </span>
+                      </span>
+                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500">
+                        {lastPaidReceipt.id}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </SectionCard>
 

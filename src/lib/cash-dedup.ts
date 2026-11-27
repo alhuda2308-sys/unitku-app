@@ -46,15 +46,34 @@
 
 import { MONTH_NAMES } from "./kost-data";
 
+/** Indeks bulan (0-11) dari nama bulan — TOLERAN VARIAN: singkatan kanonik
+ *  ("Des", "Okt"), nama penuh Indonesia ("Desember", "Oktober", "Agustus",
+ *  "Pebruari") dan ejaan alternatif ("Ags", "Sept"). Data manual pemilik tak
+ *  selalu memakai singkatan kanonik — kwitansi perpanjangan tidak boleh gagal
+ *  di-backfill hanya karena deskripsi menulis "(Periode Desember 2026)". */
+function monthIndexFromName(name: string): number {
+  const n = name.trim().toLowerCase();
+  if (!n) return -1;
+  const exact = MONTH_NAMES.findIndex((m) => m.toLowerCase() === n);
+  if (exact >= 0) return exact;
+  // Prefek dua arah — minimal 3 huruf agar "Ju" tidak ambigu (Jun/Jul)
+  if (n.length >= 3) {
+    const prefix = MONTH_NAMES.findIndex(
+      (m) => n.startsWith(m.toLowerCase()) || m.toLowerCase().startsWith(n),
+    );
+    if (prefix >= 0) return prefix;
+  }
+  const aliases: Record<string, number> = { agu: 7, ags: 7, peb: 1, februari: 1 };
+  return aliases[n] ?? -1;
+}
+
 /** monthKey "yyyy-mm" dari token tanggal kanonik "12 Nov 2026" / "Nov 2026". */
 function monthKeyFromToken(token: string): string | null {
   const parts = token.trim().split(/\s+/);
   if (parts.length < 2) return null;
   const monthName = parts[parts.length === 2 ? 0 : 1]; // "Nov 2026" | "12 Nov 2026"
   const year = parts[parts.length - 1];
-  const monthIdx = MONTH_NAMES.findIndex(
-    (m) => m.toLowerCase() === monthName.toLowerCase(),
-  );
+  const monthIdx = monthIndexFromName(monthName);
   if (monthIdx < 0 || !/^\d{4}$/.test(year)) return null;
   return `${year}-${String(monthIdx + 1).padStart(2, "0")}`;
 }
@@ -148,8 +167,11 @@ export function roomSlugFromId(id: string): string | null {
 
 /** Kunci kamar dari deskripsi kanonik — "… Kamar 01-01 - Afra (Sewa …)" →
  *  "01-01" (lowercase). Berhenti di " - ", " (", atau akhir teks; nomor kamar
- *  bertanda hubung ("01-01") tetap utuh. */
-function roomKeyFromDescription(description: string): string | null {
+ *  bertanda hubung ("01-01") tetap utuh. DIEKSPOR juga utk server
+ *  (cash-sync.ts): mencocokkan entri kas perpanjangan ke kamar aktif via
+ *  NOMOR di deskripsi — slug id entri lama bisa memakai roomId UUID/CUID
+ *  atau nomor lama yang tak lagi cocok dengan rooms.id saat ini. */
+export function roomKeyFromDescription(description: string): string | null {
   const re = /\bkamar\s+([^()]*?)\s*(?=\s[-–—]\s|\(|$)/i;
   const m = re.exec(description);
   if (!m) return null;

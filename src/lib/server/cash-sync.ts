@@ -39,7 +39,7 @@
 
 import { Prisma } from "@prisma/client";
 import { db } from "@/lib/prisma";
-import { periodMonthsFromDescription, roomSlugFromId } from "@/lib/cash-dedup";
+import { periodMonthsFromDescription, roomKeyFromDescription, roomSlugFromId } from "@/lib/cash-dedup";
 import { dateSortFromLabel } from "@/lib/kost-cashflow";
 import { dateToLabel, wibDateLabel, wibDateParts, wibMidnight } from "@/lib/kost-data";
 import { periodLabelFromKey, periodShortLabel } from "@/lib/kost-invoices";
@@ -189,9 +189,14 @@ export async function syncMissingRentalIncome(
     });
 
     // 2) Entri kas masuk milik scope — indeks cakupan (deskripsi utk atribusi
-    //    "entri ini milik kamar R bulan M")
+    //    "entri ini milik kamar R bulan M"). Entri propertyId NULL (data lama
+    //    pra-multi-cabang) ikut dibaca — atribusinya dijaga ketat (slug global
+    //    unik / nomor+penyewa unik) agar tidak salah kamar.
     const masukEntries = await db.cashEntry.findMany({
-      where: { propertyId: { in: propertyIds }, type: "masuk" },
+      where: {
+        type: "masuk",
+        OR: [{ propertyId: { in: propertyIds } }, { propertyId: null }],
+      },
       select: { id: true, propertyId: true, amount: true, dateSort: true, description: true },
     });
     const existingIds = new Set(masukEntries.map((e) => e.id));
@@ -199,16 +204,16 @@ export async function syncMissingRentalIncome(
       masukEntries.map((e) => `${e.propertyId ?? ""}|${e.amount}|${e.dateSort}`),
     );
 
-    // 3) Nomor kamar murni utk deskripsi
-    const roomIds = [...new Set(paidInvoices.map((i) => i.roomId))];
+    // 3) Kamar milik scope — nomor utk deskripsi + peta atribusi deskripsi→
+    //    kamar (slug id entri lama bisa memakai roomId UUID/CUID atau nomor
+    //    versi lain; NOMOR di deskripsi & nama penyewa adalah identitas yang
+    //    stabil lintas format id).
+    const scopeRooms = await db.room.findMany({
+      where: { propertyId: { in: propertyIds } },
+      select: { id: true, nomor: true, propertyId: true, tenant: { select: { name: true } } },
+    });
     const nomorById = new Map<string, string>();
-    if (roomIds.length > 0) {
-      const roomRows = await db.room.findMany({
-        where: { id: { in: roomIds } },
-        select: { id: true, nomor: true },
-      });
-      for (const r of roomRows) nomorById.set(r.id, r.nomor?.trim() || r.id);
-    }
+    for (const r of scopeRooms) nomorById.set(r.id, r.nomor?.trim() || r.id);
 
     // ── Indeks PASANGAN perpanjangan (anti-dobel level DB) ──────────────────
     // Entri kas ber-id deterministik KM-AUTO-RENEW-<slug>-*/KM-ROOMSYNC2?-*
@@ -217,16 +222,39 @@ export async function syncMissingRentalIncome(
     // kwitansi hasil backfill syncMissingRenewInvoices() — TIDAK dibuatkan
     // entri kedua di PASS 1: satu pembayaran = satu baris Buku Kas. Dedup
     // baca (cash-dedup.ts) tetap jaga-jaga lapis kedua di sisi tampilan.
+    // Atribusi TIGA LAPIS: slug id → nomor "Kamar <x>" di deskripsi → nama
+    // penyewa di deskripsi — entri manual/lama ber-id numerik atau slug yang
+    // tidak cocok dgn rooms.id saat ini TETAP dikenali pasangannya.
+    const roomAttribution = scopeRooms.map((r) => ({
+      propertyId: r.propertyId ?? "",
+      slug: r.id.replace(/[^A-Za-z0-9-]/g, "") || "room",
+      nomorLower: (r.nomor?.trim() || r.id).toLowerCase(),
+      tenantLower: (r.tenant?.name ?? "").trim().toLowerCase(),
+    }));
     const renewCoveredMonths = new Set<string>(); // "prop|roomSlug|yyyy-mm"
     for (const e of masukEntries) {
-      const slug = roomSlugFromId(e.id);
-      if (!slug) continue;
       const months = periodMonthsFromDescription(e.description ?? "");
       if (months.length === 0) {
         const s = String(e.dateSort).padStart(8, "0");
         months.push(`${s.slice(0, 4)}-${s.slice(4, 6)}`);
       }
-      for (const m of months) renewCoveredMonths.add(`${e.propertyId ?? ""}|${slug}|${m}`);
+      const slug = roomSlugFromId(e.id);
+      if (slug) {
+        for (const m of months) renewCoveredMonths.add(`${e.propertyId ?? ""}|${slug}|${m}`);
+        continue;
+      }
+      // Tanpa slug yang cocok — atribusi via deskripsi (nomor → nama penyewa)
+      const descLower = (e.description ?? "").toLowerCase();
+      const nomorKey = roomKeyFromDescription(e.description ?? "");
+      for (const r of roomAttribution) {
+        if (e.propertyId && e.propertyId !== r.propertyId) continue; // isolasi cabang
+        const matched =
+          (!!nomorKey && r.nomorLower === nomorKey) ||
+          (!!r.tenantLower && descLower.includes(r.tenantLower));
+        if (matched) {
+          for (const m of months) renewCoveredMonths.add(`${r.propertyId}|${r.slug}|${m}`);
+        }
+      }
     }
 
     // ── PASS 1: invoice lunas tanpa entri kas → buatkan (idempoten) ──────────
@@ -497,38 +525,73 @@ export async function syncMissingRentalIncome(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Backfill KWITANSI perpanjangan — entri kas KM-AUTO-RENEW-… tanpa invoice
+// Backfill KWITANSI perpanjangan & sewa — entri kas tanpa invoice lunas
 //
-// Latar: perpanjangan sewa yang diproses SEBELUM penerbitan invoice otomatis
-// ada (atau lewat jalur fallback agregat) hanya mencatat entri kas
-// KM-AUTO-RENEW-… di Buku Kas — TANPA record invoice di Tagihan & Invoice,
-// jadi pemilik tidak punya kwitansi untuk dicetak/dikirim ke penyewa
-// (kasus nyata: Kamar 10 diperpanjang 1 bulan, kas tercatat, kwitansi kosong).
+// Latar (laporan pemilik): kwitansi perpanjangan Kamar 02-10 (Ayesha Nadia
+// Savitri, periode Des 2026) yang SUDAH masuk Buku Kas tidak pernah muncul di
+// Tagihan & Invoice — yang tampil hanya invoice Nov (#INV-202611-02-10).
+// Akar masalahnya dua:
+//   1) entri kas perpanjangan versi lama TANPA token periode "(Periode …)" di
+//      deskripsi → atribusi jatuh ke bulan TANGGAL entri (Nov) — bulan yang
+//      sudah punya invoice → Des tidak pernah dipasangkan;
+//   2) pencocokan entri→kamar terlalu bergantung pada slug id entri
+//      (KM-AUTO-RENEW-<slug>-…) — slug lama bisa memakai roomId UUID/CUID,
+//      nomor versi lain, atau entri ber-id numerik sehingga kamar tak ketemu.
 //
 // Solusi (dipanggil saat membuka Tagihan & Invoice — GET /api/invoices — dan
-// self-heal Buku Kas): setiap entri masuk KM-AUTO-RENEW-… diuraikan →
-// kamar (slug id) + PERIODE bulan dari deskripsi "(Periode Nov 2026)" /
-// rentang "(Periode Okt 2026 – Des 2026)" → untuk setiap periode yang belum
-// punya invoice:
-//   • belum ada invoice sama sekali → buatkan invoice berstatus "lunas"
-//     (paidAt = tanggal kas entri — uang diterima hari itu), nominal = harga
-//     sewa kamar per siklus, rincian "Sewa Kamar", id deterministik
-//     "#INV-<yyyymm>-<nomor>-SYNC" (+seq bila tabrakan) → idempoten;
-//   • ada invoice draft/belum bayar periode sama → langsung dilunasi dgn
-//     paidAt = tanggal kas entri.
-// Entri kas TIDAK dibuat/diubah — pemasukannya SUDAH tercatat oleh entri
-// perpanjangan tsb; PASS 1 syncMissingRentalIncome juga mengenali pasangan
-// ini (renewCoveredMonths) agar invoice hasil backfill tidak dibuatkan entri
-// kedua → Buku Kas tidak pernah mendobel (kas perpanjangan tampil SEKALI,
-// kwitansinya tampil penuh di Tagihan & Invoice).
+// self-heal Buku Kas GET /api/cash + POST /api/cash/sync):
+//
+// SET ENTRI YANG DIAUDIT (dilebarkan — audit seluruh pola id & deskripsi):
+//   • id KM-AUTO-RENEW-… (perpanjangan fallback agregat);
+//   • id KM-ROOMSYNC… (backfill sinkronisasi lama);
+//   • SEMUA entri berdeskripsi "Perpanjangan sewa …" apa pun id-nya
+//     (catatan manual pemilik pun berhak kwitansi);
+//   • id KM-AUTO-INV-… SENGAJA DILEWATI — entri itu lahir BERSAMA invoice-nya;
+//     invoice yang tak ada berarti sengaja dibatalkan pemilik (jangan
+//     dihidupkan ulang).
+//   Entri propertyId NULL (data lama pra-multi-cabang) ikut dibaca; kamar
+//   dicocokkan ketat (slug global unik / nomor+penyewa unik per scope).
+//
+// KECOCOKAN ENTRI → KAMAR (TIGA LAPIS, tak bergantung format slug id):
+//   1. slug roomId dari id entri;
+//   2. NOMOR kamar di deskripsi ("… Kamar 02-10 - …") → rooms.nomor aktif;
+//      kandidat ganda (nomor sama lintas cabang dgn propertyId null) → batal
+//      (aman, tidak menebak);
+//   3. NAMA penyewa aktif di deskripsi (deskripsi tanpa nomor kamar), juga
+//      wajib unik.
+//
+// PERIODE YANG DIBAYAR (urut prioritas):
+//   a. token "(Periode …)"/"(Sewa …)" di deskripsi — tunggal, rentang
+//      "Des 2026 – Jan 2027", rantai N siklus, nama bulan penuh Indonesia
+//      ("Desember 2026") — parsing toleran (monthIndexFromName);
+//   b. INFERENSI ANCHOR (baru — memperbaiki kasus laporan): deskripsi tanpa
+//      periode → periode disimpulkan dari siklus TERBAYAR kamar (due <
+//      nextBillingDate/contractEnd, ≤ hari ini) yang BELUM punya invoice
+//      lunas, diambil TER-UMUR dulu (settlement tunggakan tertua lebih dulu;
+//      beberapa entri perpanjangan berurutan memetakan entri → bulan
+//      berurutan tanpa saling meniadakan) — dibatasi floor(amount / harga).
+//      nextBillingDate penghuni yang sudah maju ke Des/Jan berarti siklus Des
+//      itu TERBAYAR → kwitansi #INV-202612-…-SYNC diterbitkan dgn paidAt =
+//      tanggal transaksi kas (uang diterima hari itu).
+//   Setelah atribusi inferensi, deskripsi entri DIPERKAYA token "(Periode …)"
+//   (idempoten — hanya bila belum ada token) agar PASS 1 (renewCoveredMonths),
+//   dedup baca (cash-dedup.ts) & badge "Periode Des 2026" Buku Kas mengenali
+//   pasangan entri↔kwitansi. Ini satu-satunya tulisan ke tabel kas.
+//
+// Entri kas TIDAK dibuatkan baris kedua — pemasukannya SUDAH tercatat oleh
+// entri perpanjangan tsb; PASS 1 syncMissingRentalIncome mengenali pasangan
+// (renewCoveredMonths, atribusi 3 lapis) agar invoice hasil backfill tidak
+// dibuatkan entri kedua → Buku Kas tidak pernah mendobel: kas perpanjangan
+// tampil SEKALI, kwitansinya tampil penuh di Tagihan & Invoice (filter Des
+// 2026 langsung memuatnya).
 //
 // Guard: maksimal RENEW_BACKFILL_MAX_MONTHS periode per entri & jumlah bulan
 // tidak boleh melebihi nominal tercatat (floor(amount / harga kamar)) —
 // kwitansi tidak pernah melebihi pemasukan yang benar-benar masuk. Kamar
 // Harian/Mingguan dgn entri agregat tetap di-backfill utk bulan-bulan yang
 // disebut deskripsinya (satu kwitansi per bulan kalender).
-// IDEMPOTEN: @@unique(roomId+periodKey) + cek pre-scan → dijalankan berapa
-// kali pun hasilnya sama; fail-open, tidak pernah menjatuhkan pemanggil.
+// IDEMPOTEN: @@unique(roomId+periodKey) + indeks invoice pre-load → dijalankan
+// berapa kali pun hasilnya sama; fail-open, tidak pernah menjatuhkan pemanggil.
 // ─────────────────────────────────────────────────────────────────────────────
 export async function syncMissingRenewInvoices(
   propertyIds: string[],
@@ -536,19 +599,27 @@ export async function syncMissingRenewInvoices(
   const EMPTY_RESULT: RenewInvoiceSyncResult = { created: 0, markedPaid: 0, scanned: 0 };
   if (propertyIds.length === 0) return EMPTY_RESULT;
   try {
-    // 1) Entri kas PERPANJANGAN otomatis milik scope — sumber periode & tanggal
-    const renewEntries = await db.cashEntry.findMany({
+    // 1) Entri kas pemasukan sewa milik scope (+propertyId null utk data lama)
+    //    — kandidat sumber kwitansi. Urut tanggal terlama dulu: settlement
+    //    tunggakan & pemetaan entri-perpanjangan → bulan berurutan.
+    const cashRows = await db.cashEntry.findMany({
       where: {
-        propertyId: { in: propertyIds },
         type: "masuk",
         category: "Sewa Kamar",
-        id: { startsWith: "KM-AUTO-RENEW-" },
+        OR: [{ propertyId: { in: propertyIds } }, { propertyId: null }],
       },
       orderBy: [{ dateSort: "asc" }, { id: "asc" }],
     });
+    const descLowerOf = (d: string | null | undefined) => (d ?? "").trim().toLowerCase();
+    const renewEntries = cashRows.filter((e) => {
+      if (e.id.startsWith("KM-AUTO-INV-")) return false; // pelunasan invoice — jangan sentuh
+      if (e.id.startsWith("KM-AUTO-RENEW-")) return true;
+      if (e.id.startsWith("KM-ROOMSYNC")) return true; // backfill sinkronisasi lama
+      return descLowerOf(e.description).startsWith("perpanjangan sewa");
+    });
     if (renewEntries.length === 0) return EMPTY_RESULT;
 
-    // 2) Peta slug roomId → kamar (beserta penyewa) — isolasi per properti scope
+    // 2) Kamar milik scope (+penyewa) — peta slug, nomor & nama penyewa
     const rooms = await db.room.findMany({
       where: { propertyId: { in: propertyIds } },
       include: { tenant: true },
@@ -560,36 +631,153 @@ export async function syncMissingRenewInvoices(
       if (!roomBySlug.has(slug)) roomBySlug.set(slug, room);
     }
     const nomorOf = (room: (typeof rooms)[number]) => room.nomor?.trim() || room.id;
+    const nomorLowerOf = (room: (typeof rooms)[number]) => nomorOf(room).toLowerCase();
+    const tenantLowerOf = (room: (typeof rooms)[number]) =>
+      (room.tenant?.name ?? "").trim().toLowerCase();
+
+    /** Nama penyewa di deskripsi kanonik — "… Kamar 02-10 - Ayesha Nadia
+     *  Savitri (Periode …)" → "Ayesha Nadia Savitri" (null bila tak terurai). */
+    const tenantNameFromDescription = (description: string): string | null => {
+      const m = /\bkamar\s+[^()]*?\s*[-–—]\s*([^()]+?)\s*(?:\(|$)/i.exec(description);
+      const name = m?.[1]?.trim();
+      return name ? name : null;
+    };
+
+    // 3) Indeks invoice milik scope — anti-dobel @@unique(roomId+periodKey)
+    //    tanpa query per periode (pre-load sekali, dimutakhirkan lokal saat run).
+    const invoiceRows = await db.invoice.findMany({
+      where: { propertyId: { in: propertyIds } },
+      select: { id: true, roomId: true, periodKey: true, status: true },
+    });
+    const invoiceIndex = new Map<string, { id: string; status: string }>();
+    const existingInvoiceIds = new Set<string>();
+    for (const inv of invoiceRows) {
+      existingInvoiceIds.add(inv.id);
+      invoiceIndex.set(`${inv.roomId}|${inv.periodKey}`, { id: inv.id, status: inv.status });
+    }
+
+    // 4) Bulan siklus TERBAYAR per kamar (memoized, dihitung malas) — basis
+    //    inferensi periode utk entri berdeskripsi tanpa "(Periode/Sewa …)".
+    const paidCycleMonthsByRoom = new Map<string, string[]>();
+    const paidCycleMonthsOf = (room: (typeof rooms)[number]): string[] => {
+      const cached = paidCycleMonthsByRoom.get(room.id);
+      if (cached) return cached;
+      const pad2 = (n: number) => String(n).padStart(2, "0");
+      const months: string[] = [];
+      const seen = new Set<string>();
+      const push = (d: Date) => {
+        const { year, month } = wibDateParts(d);
+        const key = `${year}-${pad2(month)}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          months.push(key); // urut siklus = urut naik (oldest-first)
+        }
+      };
+      const start = room.tenant?.moveInAt ?? room.contractStart ?? null;
+      const anchor = room.nextBillingDate ?? room.contractEnd ?? null;
+      const now = new Date();
+      const { year: wibY, month: wibM, day: wibD } = wibDateParts(now);
+      const todayWib = new Date(Date.UTC(wibY, wibM - 1, wibD));
+      if (start && anchor && anchor.getTime() > start.getTime()) {
+        let cursor = new Date(start.getTime());
+        let guard = 0;
+        while (cursor.getTime() < anchor.getTime() && guard < 240) {
+          if (wibMidnight(cursor).getTime() <= todayWib.getTime()) push(cursor);
+          cursor = advanceOneCycle(cursor, room.contractDuration);
+          guard += 1;
+        }
+      } else if (!start && anchor && anchor.getTime() >= todayWib.getTime()) {
+        // Tanpa jejak tanggal masuk — satu kandidat dari anchor (sejajar PASS 2)
+        push(stepBackOneCycle(anchor, room.contractDuration));
+      }
+      paidCycleMonthsByRoom.set(room.id, months);
+      return months;
+    };
 
     let created = 0;
     let markedPaid = 0;
     const usedIds = new Set<string>(); // anti-tabrakan id antar periode/kamar run ini
 
     for (const entry of renewEntries) {
-      const slug = roomSlugFromId(entry.id);
-      if (!slug) continue;
-      const room = roomBySlug.get(slug);
-      if (!room || room.price <= 0) continue; // kamar terhapus / tanpa tarif
+      // ── Pencocokan kamar TIGA LAPIS (slug → nomor deskripsi → nama penyewa)
+      const resolveRoom = (): (typeof rooms)[number] | null => {
+        const slug = roomSlugFromId(entry.id);
+        if (slug) {
+          const bySlug = roomBySlug.get(slug);
+          if (bySlug) return bySlug;
+        }
+        const inScope = (r: (typeof rooms)[number]) =>
+          !entry.propertyId || r.propertyId === entry.propertyId;
+        // Deskripsi → nomor kamar aktif (slug id lama bisa memakai roomId
+        // UUID/CUID atau nomor versi lain yang tak cocok dgn rooms.id kini)
+        const nomorKey = roomKeyFromDescription(entry.description ?? "");
+        if (nomorKey) {
+          const candidates = rooms.filter((r) => inScope(r) && nomorLowerOf(r) === nomorKey);
+          if (candidates.length === 1) return candidates[0]; // ganda → batal, tak menebak
+        }
+        // Deskripsi → nama penyewa aktif (deskripsi tanpa nomor kamar)
+        const descLower = descLowerOf(entry.description);
+        if (descLower) {
+          const candidates = rooms.filter(
+            (r) => inScope(r) && !!tenantLowerOf(r) && descLower.includes(tenantLowerOf(r)),
+          );
+          if (candidates.length === 1) return candidates[0];
+        }
+        return null;
+      };
+      const room = resolveRoom();
+      if (!room || room.price <= 0) continue; // kamar tak teridentifikasi / tanpa tarif
 
-      // Periode yang dicakup entri — dari deskripsi "(Periode …)"; fallback
-      // bulan tanggal entri utk deskripsi lama tanpa periode.
-      const months = periodMonthsFromDescription(entry.description ?? "");
-      if (months.length === 0) {
-        const s = String(entry.dateSort).padStart(8, "0");
-        months.push(`${s.slice(0, 4)}-${s.slice(4, 6)}`);
+      // ── Periode yang dibayar: token deskripsi → inferensi anchor ──
+      const parsedMonths = periodMonthsFromDescription(entry.description ?? "");
+      let inferred = false;
+      let months: string[];
+      if (parsedMonths.length > 0) {
+        months = parsedMonths;
+      } else {
+        // Deskripsi lama tanpa periode — simpan dari siklus terbayar kamar yang
+        // belum punya kwitansi lunas (nextBillingDate sudah maju = siklus itu
+        // terbayar; invoice hanya Nov → kwitansi Des yang hilang).
+        inferred = true;
+        months = paidCycleMonthsOf(room).filter((m) => {
+          const cur = invoiceIndex.get(`${room.id}|${m}`);
+          return !cur || cur.status !== "lunas";
+        });
       }
+      if (months.length === 0) continue; // tak ada periode yang bisa dipasangkan
+
       // Sanity: cap bulan & tidak melebihi nominal tercatat (floor siklus).
       const capped = months.slice(0, RENEW_BACKFILL_MAX_MONTHS);
       const affordable = Math.max(1, Math.floor(entry.amount / room.price));
       const targetMonths = capped.slice(0, Math.min(capped.length, affordable));
+      if (targetMonths.length === 0) continue;
+
+      // Uang diterima pada tanggal transaksi kas entri (bukan hari sync).
+      const paidAt =
+        entry.entryDate ??
+        (() => {
+          const s = String(entry.dateSort).padStart(8, "0");
+          return new Date(
+            Date.UTC(Number(s.slice(0, 4)), Number(s.slice(4, 6)) - 1, Number(s.slice(6, 8))),
+          );
+        })();
+
+      // Nama penyewa kwitansi — dari deskripsi entri (bisa penyewa lama utk
+      // entri historis), fallback penyewa aktif kamar. Nomor WA hanya dipakai
+      // bila nama deskripsi = penyewa aktif (hindari salah kirim kwitansi).
+      const descTenantName = tenantNameFromDescription(entry.description ?? "");
+      const sameTenant =
+        !!descTenantName &&
+        !!tenantLowerOf(room) &&
+        descTenantName.toLowerCase() === tenantLowerOf(room);
+      const invoiceTenantName = descTenantName ?? room.tenant?.name ?? null;
+      const invoiceTenantPhone =
+        !descTenantName || sameTenant ? room.tenant?.phone ?? null : null;
 
       for (const periodKey of targetMonths) {
-        const existing = await db.invoice.findUnique({
-          where: { roomId_periodKey: { roomId: room.id, periodKey } },
-          include: { lines: true },
-        });
+        const indexKey = `${room.id}|${periodKey}`;
+        const existing = invoiceIndex.get(indexKey);
         if (existing?.status === "lunas") continue; // kwitansi sudah ada — idempoten
-        const paidAt = entry.entryDate; // uang diterima pada tanggal entri kas
         try {
           if (existing) {
             // Tagihan periode itu sudah ada (draft/belum bayar/menunggak) —
@@ -598,6 +786,7 @@ export async function syncMissingRenewInvoices(
               where: { id: existing.id },
               data: { status: "lunas", paidAt, dayOffset: null },
             });
+            invoiceIndex.set(indexKey, { id: existing.id, status: "lunas" });
             markedPaid += 1;
           } else {
             const [yy, mm] = periodKey.split("-").map(Number);
@@ -607,20 +796,22 @@ export async function syncMissingRenewInvoices(
             let seq = 2;
             while (
               usedIds.has(invoiceId) ||
+              existingInvoiceIds.has(invoiceId) ||
               (await db.invoice.findUnique({ where: { id: invoiceId }, select: { id: true } }))
             ) {
               invoiceId = `${baseInvoiceId}-${seq}`;
               seq += 1;
             }
             usedIds.add(invoiceId);
+            existingInvoiceIds.add(invoiceId);
             await db.invoice.create({
               data: {
                 id: invoiceId,
                 roomId: room.id,
                 // Isolasi multi-cabang — kwitansi milik properti kamar
                 propertyId: room.propertyId,
-                tenantName: room.tenant?.name ?? null,
-                tenantPhone: room.tenant?.phone ?? null,
+                tenantName: invoiceTenantName,
+                tenantPhone: invoiceTenantPhone,
                 roomType: room.type,
                 periodLabel: periodLabelFromKey(periodKey),
                 periodKey,
@@ -632,6 +823,7 @@ export async function syncMissingRenewInvoices(
                 lines: { create: [{ label: "Sewa Kamar", amount: room.price }] },
               },
             });
+            invoiceIndex.set(indexKey, { id: invoiceId, status: "lunas" });
             created += 1;
           }
         } catch (err) {
@@ -640,6 +832,26 @@ export async function syncMissingRenewInvoices(
             console.error("[cash-sync] gagal backfill kwitansi perpanjangan kamar", room.id, periodKey, err);
           }
         }
+      }
+
+      // ── Pengayaan deskripsi (atribusi periode hasil inferensi) ───────────
+      // Deskripsi tanpa token periode yang berhasil dipasangkan diberi token
+      // kanonik "(Periode …)" — PASS 1 (renewCoveredMonths), dedup baca &
+      // badge "Periode Des 2026" Buku Kas mengenali pasangan entri↔kwitansi.
+      if (
+        inferred &&
+        targetMonths.length > 0 &&
+        !/\(\s*(?:Sewa|Periode)\s/i.test(entry.description ?? "")
+      ) {
+        const span =
+          targetMonths.length === 1
+            ? periodShortLabel(targetMonths[0])
+            : `${periodShortLabel(targetMonths[0])} – ${periodShortLabel(targetMonths[targetMonths.length - 1])}`;
+        const base =
+          (entry.description ?? "").trim() || `Perpanjangan sewa Kamar ${nomorOf(room)}`;
+        await db.cashEntry
+          .update({ where: { id: entry.id }, data: { description: `${base} (Periode ${span})` } })
+          .catch(() => null); // pengayaan — kegagalan tak menjatuhkan sync
       }
     }
     return { created, markedPaid, scanned: renewEntries.length };
