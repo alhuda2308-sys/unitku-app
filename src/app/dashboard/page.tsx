@@ -2101,7 +2101,9 @@ export default function IndoKostPage() {
                 : `${cycleLabels[0]} – ${cycleLabels[cycleLabels.length - 1]}`;
           updateCashEntries((prev) => [
             {
-              id: localCashId(),
+              // Cermin renewalCashId server — id deterministik per kamar+akhir
+              // kontrak agar dedup & atribusi perilakunya identik
+              id: `KM-AUTO-RENEW-${room.id}-${String(renewEnd.getFullYear())}${String(renewEnd.getMonth() + 1).padStart(2, "0")}${String(renewEnd.getDate()).padStart(2, "0")}`,
               dateLabel: todayLabel,
               dateSort: dateSortFromLabel(todayLabel),
               type: "masuk",
@@ -2151,10 +2153,11 @@ export default function IndoKostPage() {
                 ),
             ),
           ]);
-          // Pemasukan per invoice — tanggal hari ini, periode di deskripsi
+          // Pemasukan per invoice — tanggal hari ini, periode di deskripsi;
+          // id = autoCashId(invoice.id) persis server (cermin idempoten)
           updateCashEntries((prev) => [
             ...newInvoices.map((inv) => ({
-              id: localCashId(),
+              id: `KM-AUTO-${inv.id.replace(/[^A-Za-z0-9-]/g, "")}`,
               dateLabel: todayLabel,
               dateSort: dateSortFromLabel(todayLabel),
               type: "masuk" as const,

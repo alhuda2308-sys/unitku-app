@@ -87,8 +87,23 @@ export function TagihanView({
   onReceiptWa,
   onCancelInvoice,
 }: TagihanViewProps) {
-  // Periode dinamis — default bulan & tahun berjalan (new Date())
-  const monthOptions = useMemo(() => buildMonthOptions(), []);
+  // Periode dinamis — default bulan & tahun berjalan (new Date()).
+  // Opsi bulan = jendela standar (1 depan + 3 belakang) + SEMUA bulan yang
+  // benar-benar berisi tagihan — kwitansi perpanjangan sewa untuk periode
+  // jauh di depan (mis. +6/+12 bulan) tetap bisa dipilih & dicetak, tidak
+  // hilang dari dropdown (pola yang sama dgn dropdown Buku Kas).
+  const monthOptions = useMemo(() => {
+    const base = buildMonthOptions();
+    const known = new Set(base.map((o) => o.key));
+    const extras: { key: string; label: string; tag?: string }[] = [];
+    const addKey = (key: string) => {
+      if (!/^\d{4}-\d{2}$/.test(key) || known.has(key)) return;
+      known.add(key);
+      extras.push({ key, label: periodShortLabel(key) });
+    };
+    for (const inv of invoices) addKey(inv.periodKey);
+    return [...base, ...extras].sort((a, b) => b.key.localeCompare(a.key));
+  }, [invoices]);
   const [monthKey, setMonthKey] = useState(currentPeriodKey);
   const [statusTab, setStatusTab] = useState<StatusTab>("all");
   const [generating, setGenerating] = useState(false);
