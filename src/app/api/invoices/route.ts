@@ -60,12 +60,16 @@ export async function GET(request: NextRequest) {
       user,
       request.nextUrl.searchParams.get("propertyId")?.trim() || null,
     );
-    // SELF-HEAL Tagihan & Invoice — backfill KWITANSI perpanjangan lama: entri
-    // kas KM-AUTO-RENEW-… (perpanjangan versi lama/fallback tanpa invoice)
-    // dibuatkan pasangan invoice berstatus "Lunas" (paidAt = tanggal kas) —
-    // transaksi seperti Kamar 10 yang diperpanjang sebelum fitur ini langsung
-    // muncul di sini & kwitansinya siap dicetak/dikirim. Idempoten & fail-open;
-    // entri kas TIDAK ditambah (pemasukan sudah tercatat — anti-dobel).
+    // SELF-HEAL Tagihan & Invoice — DUA METODE backfill kwitansi (idempoten,
+    // fail-open; TIDAK menambah entri kas — anti-dobel):
+    //   A) dari SELURUH pemasukan sewa di Buku Kas (KM-AUTO-RENEW-/KM-AUTO-INV-
+    //      yatim/KM-ROOMSYNC/manual — cocok kamar via slug/nomor ternormalisasi/
+    //      nama penyewa) → invoice "Lunas" (paidAt = tanggal kas);
+    //   B) dari kontrak penghuni aktif (nextBillingDate maju = siklus terbayar,
+    //      termasuk dibayar di depan tempo) → bulan tanpa kwitansi diterbitkan
+    //      dari bukti pembayaran terakhir di Buku Kas.
+    // Transaksi lama seperti Kamar 02-10 yang diperpanjang sebelum fitur ini
+    // langsung muncul di sini & kwitansinya siap dicetak/dikirim.
     await syncMissingRenewInvoices(scope);
     // Filter kolom LANGSUNG propertyId (tanpa join room) — kolom di-backfill
     // otomatis oleh self-heal sehingga seluruh baris terisi.

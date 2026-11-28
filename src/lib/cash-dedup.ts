@@ -179,6 +179,22 @@ export function roomKeyFromDescription(description: string): string | null {
   return nomor || null;
 }
 
+/** Normalisasi nomor kamar utk pencocokan TOLERAN — "02-10" ≡ "2-10" ≡
+ *  "02 10" (nol depan tiap segmen dihilangkan, pemisah diratakan). Data
+ *  manual pemilik & entri versi lama tak selalu menulis nomor persis seperti
+ *  rooms.nomor — kwitansi perpanjangan tidak boleh gagal dipasangkan hanya
+ *  karena beda nol depan. DIEKSPOR utk server (cash-sync.ts) agar atribusi
+ *  entri→kamar di PASS 1 & backfill kwitansi memakai aturan yang SAMA. */
+export function normalizeRoomKey(nomor: string): string {
+  return nomor
+    .trim()
+    .toLowerCase()
+    .split(/[-/\s]+/)
+    .map((seg) => seg.replace(/^0+(?=\d)/, ""))
+    .filter(Boolean)
+    .join("-");
+}
+
 /** Kunci kamar utk dedup — deskripsi DULULAH (nomor kamar unik per properti &
  *  konsisten di SEMUA jalur pencatatan: pelunasan invoice memakai nomor kamar
  *  murni, begitu juga backfill & perpanjangan), slug id hanya fallback utk

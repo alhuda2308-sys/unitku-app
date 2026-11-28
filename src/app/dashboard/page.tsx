@@ -3977,6 +3977,11 @@ export default function IndoKostPage() {
         onEdit={(room) => setDrawerEditRoomId(room.id)}
         onUploadKtp={handleUploadTenantKtp}
         onDeleteKtp={handleDeleteTenantKtp}
+        // Kwitansi terakhir (kartu Kontrak & Deposit) → pratinjau kwitansi
+        // yang sama dgn alur perpanjangan — cetak / kirim WA tanpa mencari
+        // filter bulan di Tagihan & Invoice (paritas dgn Detail Penghuni).
+        invoices={invoices}
+        onViewLatestReceipt={(inv) => setRenewReceipt(inv)}
       />
 
       {/* Edit Data Penghuni — jalur Denah Kamar (dibuka dr tombol deposit) */}

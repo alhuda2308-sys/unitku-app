@@ -1,6 +1,6 @@
 "use client";
 
-import { BadgeCheck, DoorOpen, Megaphone, MessageCircle, PencilLine, PhoneCall } from "lucide-react";
+import { BadgeCheck, DoorOpen, Megaphone, MessageCircle, PencilLine, PhoneCall, ReceiptText } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import {
@@ -24,6 +24,7 @@ import {
 import { cn } from "@/lib/utils";
 import { adCtaLabel, adPropertyScope } from "@/lib/ad-generator";
 import { billingDueOf } from "@/lib/room-status";
+import { type Invoice } from "@/lib/kost-invoices";
 import { FacilityBadge } from "./facility-badge";
 import { KtpDocumentCard } from "./ktp-document-card";
 import { PortalAccessCard } from "./portal-access-card";
@@ -53,6 +54,13 @@ interface RoomDrawerProps {
   /** Hapus foto KTP oleh owner (tombol "Hapus" di kartu KTP) — ktpImage
    *  dikosongkan di database, UI kembali ke keadaan tanpa foto. */
   onDeleteKtp?: (room: Room) => Promise<void> | void;
+  /** Riwayat invoice (lifted) — sumber kwitansi terakhir kamar ini di kartu
+   *  Kontrak & Deposit (paritas penuh dgn drawer Detail Penghuni menu Penghuni). */
+  invoices?: Invoice[];
+  /** Buka pratinjau kwitansi terakhir penghuni ini (invoice lunas termbaru)
+   *  — pemilik langsung mencetak / mengirim via WA tanpa mencari-cari filter
+   *  bulan di menu Tagihan & Invoice. */
+  onViewLatestReceipt?: (invoice: Invoice) => void;
 }
 
 function SectionCard({
@@ -113,10 +121,23 @@ export function RoomDrawer({
   onEdit,
   onUploadKtp,
   onDeleteKtp,
+  invoices,
+  onViewLatestReceipt,
 }: RoomDrawerProps) {
   // Cabang UI mengikuti KEHADIRAN PENYEWA (bukan status) — data anomali
   // (status ≠ "kosong" tanpa tenant) tidak boleh menghancurkan drawer.
   const vacant = !room?.tenant;
+  // Kwitansi terakhir — invoice LUNAS termbaru kamar ini (urut periode, lalu
+  // tanggal bayar). Backfill self-heal (#INV-…-SYNC) ikut masuk di sini.
+  const lastPaidReceipt = (
+    (invoices ?? []).
+      filter((i) => i.roomId === room?.id && i.status === "lunas").
+      sort(
+        (a, b) =>
+          b.periodKey.localeCompare(a.periodKey) ||
+          (b.paidAt ?? "").localeCompare(a.paidAt ?? ""),
+      )[0] ?? null
+  );
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -385,6 +406,32 @@ export function RoomDrawer({
                           )}
                         </span>
                       </InfoRow>
+                      {/* Kwitansi terakhir — akses langsung ke kwitansi lunas
+                          termbaru (termasuk hasil backfill perpanjangan):
+                          buka pratinjau → cetak / kirim via WA tanpa pindah
+                          menu. Paritas penuh dgn drawer Detail Penghuni. */}
+                      {lastPaidReceipt && onViewLatestReceipt && (
+                        <button
+                          type="button"
+                          onClick={() => onViewLatestReceipt(lastPaidReceipt)}
+                          className="flex w-full items-center justify-between gap-2 rounded-md border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-left transition-colors hover:bg-emerald-50"
+                          aria-label="Buka pratinjau kwitansi terakhir penghuni ini"
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <ReceiptText
+                              className="size-3.5 shrink-0 text-emerald-600"
+                              strokeWidth={1.75}
+                              aria-hidden="true"
+                            />
+                            <span className="text-[12.5px] font-semibold text-emerald-800">
+                              Lihat Kwitansi Terakhir
+                            </span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-500">
+                            {lastPaidReceipt.id}
+                          </span>
+                        </button>
+                      )}
                     </div>
                   </SectionCard>
 

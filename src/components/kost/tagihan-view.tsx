@@ -7,6 +7,7 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  ListFilter,
   Loader2,
   Plus,
   Search,
@@ -44,6 +45,9 @@ import { WaReminderModal } from "./wa-reminder-modal";
 import { MetricCard } from "./metric-card";
 
 type StatusTab = InvoiceStatus | "all";
+
+/** Nilai khusus selector periode — tampilkan SEMUA invoice lintas bulan */
+const ALL_PERIODS_KEY = "all";
 
 interface TagihanViewProps {
   /** Lifted to the dashboard — updates live when rooms are deleted / data is reset */
@@ -91,7 +95,10 @@ export function TagihanView({
   // Opsi bulan = jendela standar (1 depan + 3 belakang) + SEMUA bulan yang
   // benar-benar berisi tagihan — kwitansi perpanjangan sewa untuk periode
   // jauh di depan (mis. +6/+12 bulan) tetap bisa dipilih & dicetak, tidak
-  // hilang dari dropdown (pola yang sama dgn dropdown Buku Kas).
+  // hilang dari dropdown (pola yang sama dgn dropdown Buku Kas). Tiap opsi
+  // mencantumkan JUMLAH invoice-nya & opsi "Semua Periode" di paling atas
+  // agar tagihan bulan depan (Des 2026 / Jan 2027) tidak terlewat saat
+  // pengguna masih berada di filter bulan berjalan.
   const monthOptions = useMemo(() => {
     const base = buildMonthOptions();
     const known = new Set(base.map((o) => o.key));
@@ -102,11 +109,15 @@ export function TagihanView({
       extras.push({ key, label: periodShortLabel(key) });
     };
     for (const inv of invoices) addKey(inv.periodKey);
-    return [...base, ...extras].sort((a, b) => b.key.localeCompare(a.key));
+    const countOf = (key: string) => invoices.filter((i) => i.periodKey === key).length;
+    return [...base, ...extras]
+      .sort((a, b) => b.key.localeCompare(a.key))
+      .map((o) => ({ ...o, count: countOf(o.key) }));
   }, [invoices]);
   const [monthKey, setMonthKey] = useState(currentPeriodKey);
   const [statusTab, setStatusTab] = useState<StatusTab>("all");
   const [generating, setGenerating] = useState(false);
+  const isAllPeriods = monthKey === ALL_PERIODS_KEY;
 
   // Modal states
   const [waInvoice, setWaInvoice] = useState<Invoice | null>(null);
@@ -118,16 +129,16 @@ export function TagihanView({
 
   const occupiedCount = useMemo(() => rooms.filter((r) => r.tenant).length, [rooms]);
 
-  // Metrics & tabs reflect the selected period
-  const stats = useMemo(
-    () => computeInvoiceStats(invoices.filter((i) => i.periodKey === monthKey)),
-    [invoices, monthKey]
+  // Metrics & tabs reflect the selected period (atau seluruh periode bila
+  // "Semua Periode" dipilih — invoice bulan depan tetap terlihat jelas)
+  const periodInvoices = useMemo(
+    () => (isAllPeriods ? invoices : invoices.filter((i) => i.periodKey === monthKey)),
+    [invoices, isAllPeriods, monthKey]
   );
 
-  const monthInvoices = useMemo(
-    () => invoices.filter((i) => i.periodKey === monthKey),
-    [invoices, monthKey]
-  );
+  const stats = useMemo(() => computeInvoiceStats(periodInvoices), [periodInvoices]);
+
+  const monthInvoices = periodInvoices;
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -155,8 +166,8 @@ export function TagihanView({
     [monthInvoices]
   );
 
-  const monthLabel = periodShortLabel(monthKey);
-  const isCurrentMonth = monthKey === currentPeriodKey();
+  const monthLabel = isAllPeriods ? "Semua Periode" : periodShortLabel(monthKey);
+  const isCurrentMonth = !isAllPeriods && monthKey === currentPeriodKey();
 
   /** Satu sumber data tab status — dirender segmented (sm+) & pill geser (ponsel) */
   const statusTabs: SegmentedTabItem<StatusTab>[] = [
@@ -184,7 +195,8 @@ export function TagihanView({
     if (generating) return;
     setGenerating(true);
     try {
-      await onGenerate(monthKey);
+      // "Semua Periode" bukan periode tagihan — generator memakai bulan berjalan
+      await onGenerate(isAllPeriods ? currentPeriodKey() : monthKey);
     } finally {
       setGenerating(false);
     }
@@ -216,7 +228,7 @@ export function TagihanView({
   };
 
   const exportCsv = () => {
-    const rows = invoices.filter((i) => i.periodKey === monthKey);
+    const rows = periodInvoices;
     const esc = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`;
     const lines = rows.map((i) =>
       [i.id, i.roomId, i.tenantName ?? "Kamar kosong", i.periodLabel, i.dueDate, i.total, invoiceBadgeLabel(i)]
@@ -228,7 +240,7 @@ export function TagihanView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `unitku-tagihan-${monthKey}.csv`;
+    a.download = `unitku-tagihan-${isAllPeriods ? "semua-periode" : monthKey}.csv`;
     a.click();
     URL.revokeObjectURL(url);
     toast.success("Laporan CSV diunduh", { description: `${rows.length} invoice · ${monthLabel}` });
@@ -316,8 +328,24 @@ export function TagihanView({
                   <ChevronDown className="size-3.5 text-zinc-700 sm:hidden lg:inline" strokeWidth={1.75} />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-52">
+              <DropdownMenuContent align="end" className="w-56">
                 <DropdownMenuLabel className="text-xs text-zinc-700">Periode Tagihan</DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                {/* Semua Periode — lihat seluruh invoice lintas bulan sekaligus
+                    (tagihan bulan depan tak terlewat walau filter masih di
+                    bulan berjalan) */}
+                <DropdownMenuItem
+                  onClick={() => setMonthKey(ALL_PERIODS_KEY)}
+                  className="justify-between text-[13px]"
+                >
+                  <span className="flex items-center gap-2">
+                    <ListFilter className="size-3.5 text-zinc-700" strokeWidth={1.75} />
+                    Semua Periode
+                  </span>
+                  <span className="rounded border border-zinc-200 bg-zinc-50 px-1.5 text-xs font-semibold tabular-nums text-zinc-700">
+                    {invoices.length}
+                  </span>
+                </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 {monthOptions.map((m) => (
                   <DropdownMenuItem
@@ -333,7 +361,14 @@ export function TagihanView({
                         </span>
                       )}
                     </span>
-                    {monthKey === m.key && <span className="text-xs text-zinc-700">aktif</span>}
+                    <span className="flex items-center gap-2">
+                      {!!m.count && (
+                        <span className="rounded border border-zinc-200 bg-zinc-50 px-1.5 text-xs font-semibold tabular-nums text-zinc-700">
+                          {m.count}
+                        </span>
+                      )}
+                      {monthKey === m.key && <span className="text-xs text-zinc-700">aktif</span>}
+                    </span>
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuContent>
@@ -469,7 +504,7 @@ export function TagihanView({
         <div className="w-full sm:ml-auto sm:w-auto">
           <span className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-md border border-zinc-200 bg-zinc-50 px-3 text-[13px] font-medium text-zinc-700 sm:w-auto">
             <CalendarDays className="size-3.5 text-zinc-700" strokeWidth={1.75} aria-hidden="true" />
-            Periode {monthLabel}
+            {isAllPeriods ? "Semua Periode" : `Periode ${monthLabel}`}
             {isCurrentMonth && (
               <span className="rounded border border-emerald-200 bg-emerald-50 px-1 py-px text-xs font-semibold text-emerald-700">
                 Bulan Berjalan
@@ -492,9 +527,11 @@ export function TagihanView({
         onReceipt={(inv) => setReceiptInvoice(inv)}
         emptyTitle={isCurrentMonth ? "Tidak ada invoice yang cocok" : `Tidak ada tagihan untuk ${monthLabel}`}
         emptyDescription={
-          isCurrentMonth
+          isAllPeriods
             ? "Coba ubah filter status atau kata kunci pencarian."
-            : `Belum ada tagihan terbit untuk ${monthLabel} — gunakan Generator Tagihan Bulanan di atas.`
+            : isCurrentMonth
+              ? "Coba ubah filter status atau kata kunci pencarian."
+              : `Belum ada tagihan terbit untuk ${monthLabel} — gunakan Generator Tagihan Bulanan di atas.`
         }
       />
 
