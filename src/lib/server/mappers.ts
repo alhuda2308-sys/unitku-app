@@ -8,6 +8,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { dateToLabel, MONTH_NAMES, type Room as ClientRoom, type Tenant as ClientTenant } from "@/lib/kost-data";
+import { dateSortFromLabel } from "@/lib/kost-cashflow";
 import type { Invoice as ClientInvoice, InvoiceStatus, InvoiceLine as ClientInvoiceLine } from "@/lib/kost-invoices";
 import type { CashEntry as ClientCashEntry } from "@/lib/kost-cashflow";
 import type { Ticket as ClientTicket, TicketContact } from "@/lib/ticket-data";
@@ -43,6 +44,12 @@ export function toClientInvoice(
     status: invoice.status as InvoiceStatus,
     dayOffset: invoice.dayOffset ?? undefined,
     paidAt: invoice.paidAt ? dateToLabel(invoice.paidAt) : undefined,
+    // Sortable "Kwitansi Terakhir" — prioritas tanggal pembayaran RIIL (paidAt
+    // DESC, yyyyMMdd) lalu tanggal terbit (createdAt DESC): pemilihan kwitansi
+    // tidak lagi bergantung urutan periode bulan yang bisa dipengaruhi data
+    // backfill salah (#INV-…-SYNC melewati kontrak).
+    paidAtSort: invoice.paidAt ? dateSortFromLabel(dateToLabel(invoice.paidAt)) : undefined,
+    createdAtISO: invoice.createdAt.toISOString(),
     // Sewa harian (Villa/Homestay) — rentang menginap & durasi utk kwitansi WA
     checkIn: invoice.checkIn ? dateToLabel(invoice.checkIn) : undefined,
     checkOut: invoice.checkOut ? dateToLabel(invoice.checkOut) : undefined,

@@ -1361,6 +1361,9 @@ export default function IndoKostPage() {
         total: room.price,
         status: "lunas",
         paidAt: todayLabel,
+        // Sortable "Kwitansi Terakhir" (paritas server — paidAt DESC)
+        paidAtSort: dateSortFromLabel(todayLabel),
+        createdAtISO: now.toISOString(),
       };
     const paidInvoice: Invoice = { ...inv, status: "lunas", paidAt: todayLabel, dayOffset: undefined };
     updateInvoices((prev) =>
@@ -1846,6 +1849,8 @@ export default function IndoKostPage() {
         // tetap tampil "Menunggak" apa pun pembayaran — sampai kontrak
         // diperpanjang (Perpanjang Sewa) atau penghuni check-out.
         paidAt: moveInLabel,
+        paidAtSort: dateSortFromLabel(moveInLabel),
+        createdAtISO: new Date().toISOString(),
         ...(isHarian
           ? { checkIn: moveInLabel, checkOut: checkOutLabel, nights }
           : {}),
@@ -2148,6 +2153,9 @@ export default function IndoKostPage() {
               total: price,
               status: "lunas",
               paidAt: todayLabel,
+              // Sortable "Kwitansi Terakhir" (paritas server — paidAt DESC)
+              paidAtSort: dateSortFromLabel(todayLabel),
+              createdAtISO: new Date().toISOString(),
             });
           }
           updateInvoices((prev) => [

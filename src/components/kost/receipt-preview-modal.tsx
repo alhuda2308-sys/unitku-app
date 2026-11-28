@@ -122,6 +122,13 @@ function ReceiptPaper({ inv, propertyName, ownerName }: ReceiptProps) {
           <p className="mt-0.5 text-[12.5px] tabular-nums text-zinc-500">
             Terbit {inv.paidAt ?? todayLabel()}
           </p>
+          {/* Periode sewa — baris keterangan di dalam kartu kwitansi putih,
+              tepat di bawah nomor #INV-… (ikut area cetak/PDF). */}
+          {inv.periodLabel && (
+            <p className="mt-0.5 text-[12.5px] font-medium tabular-nums text-zinc-700">
+              Periode: {inv.periodLabel}
+            </p>
+          )}
         </div>
         {/* Stempel lunas — miring seperti cap kantor */}
         <span

@@ -85,15 +85,19 @@ function InfoRow({ label, children }: { label: string; children: React.ReactNode
 
 export function TenantDetailDrawer({ room, open, onOpenChange, onRenew, onCheckout, invoices, propertyName, onEdit, onUploadKtp, onDeleteKtp, onViewLatestReceipt }: TenantDetailDrawerProps) {
   const history = room ? invoices.filter((i) => i.roomId === room.id) : [];
-  // Kwitansi terakhir — invoice LUNAS termbaru kamar ini (urut periode, lalu
-  // tanggal bayar). Backfill self-heal (#INV-…-SYNC) ikut masuk di sini.
+  // Kwitansi terakhir — invoice LUNAS termbaru kamar ini. PRIORITAS UTAMA
+  // tanggal pembayaran/terbit terbaru (paidAt DESC, lalu createdAt DESC),
+  // baru periode bulan — urut periode bulan terjauh bisa memilih kwitansi
+  // hantu backfill lama (#INV-…-SYNC melewati kontrak); tanggal bayar riil
+  // (mis. #INV-202612-A-1 terbit 28 Nov) adalah kebenarannya.
   const lastPaidReceipt =
     history
       .filter((i) => i.status === "lunas")
       .sort(
         (a, b) =>
-          b.periodKey.localeCompare(a.periodKey) ||
-          (b.paidAt ?? "").localeCompare(a.paidAt ?? ""),
+          (b.paidAtSort ?? 0) - (a.paidAtSort ?? 0) ||
+          (b.createdAtISO ?? "").localeCompare(a.createdAtISO ?? "") ||
+          b.periodKey.localeCompare(a.periodKey),
       )[0] ?? null;
 
   return (

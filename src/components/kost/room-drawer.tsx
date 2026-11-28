@@ -127,15 +127,19 @@ export function RoomDrawer({
   // Cabang UI mengikuti KEHADIRAN PENYEWA (bukan status) — data anomali
   // (status ≠ "kosong" tanpa tenant) tidak boleh menghancurkan drawer.
   const vacant = !room?.tenant;
-  // Kwitansi terakhir — invoice LUNAS termbaru kamar ini (urut periode, lalu
-  // tanggal bayar). Backfill self-heal (#INV-…-SYNC) ikut masuk di sini.
+  // Kwitansi terakhir — invoice LUNAS termbaru kamar ini. PRIORITAS UTAMA
+  // tanggal pembayaran/terbit terbaru (paidAt DESC, lalu createdAt DESC),
+  // baru periode bulan — laporan: urut periode bulan terjauh memilih kwitansi
+  // hantu backfill lama (#INV-…-SYNC melewati kontrak) padahal kwitansi
+  // perpanjangan baru (#INV-202612-A-1, terbit 28 Nov) yang terakhir dibayar.
   const lastPaidReceipt = (
     (invoices ?? []).
       filter((i) => i.roomId === room?.id && i.status === "lunas").
       sort(
         (a, b) =>
-          b.periodKey.localeCompare(a.periodKey) ||
-          (b.paidAt ?? "").localeCompare(a.paidAt ?? ""),
+          (b.paidAtSort ?? 0) - (a.paidAtSort ?? 0) ||
+          (b.createdAtISO ?? "").localeCompare(a.createdAtISO ?? "") ||
+          b.periodKey.localeCompare(a.periodKey),
       )[0] ?? null
   );
 

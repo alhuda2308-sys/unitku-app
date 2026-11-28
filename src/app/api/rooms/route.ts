@@ -26,6 +26,7 @@ import { Prisma, type Property } from "@prisma/client";
 import { db } from "@/lib/prisma";
 import { ensureSeedForUser } from "@/lib/server/seed";
 import { toClientRoom } from "@/lib/server/mappers";
+import { cleanupGhostSyncInvoices } from "@/lib/server/cash-sync";
 import { syncContractOverdueStatuses } from "@/lib/server/room-status-sync";
 import { getAuthUser } from "@/lib/auth/server";
 import type { AuthUser } from "@/lib/auth/server";
@@ -77,6 +78,11 @@ export async function GET(request: NextRequest) {
       user,
       request.nextUrl.searchParams.get("propertyId")?.trim() || null,
     );
+    // SELF-HEAL kwitansi hantu — WAJIB sebelum findMany: snapshot "Status
+    // Tagihan Terakhir" (room.invoice) dipetakan dari invoice periodKey
+    // tertinggi kamar; ghost -SYNC (#INV-202705-… melewati kontrak) harus
+    // sudah dihapus agar tidak ikut terbaca. Idempoten & fail-open.
+    await cleanupGhostSyncInvoices(scope).catch(() => null);
     const rooms = await db.room.findMany({
       where: { propertyId: { in: scope } },
       include: ROOM_INCLUDE,

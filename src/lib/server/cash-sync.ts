@@ -85,6 +85,53 @@ export function renewalIncomeDescription(
  *  (deskripsi rentang panjang tidak boleh melahirkan ratusan invoice). */
 const RENEW_BACKFILL_MAX_MONTHS = 12;
 
+/** "2026-12" — kunci bulan kalender WIB dari Date (helper modul). */
+function wibMonthKey(d: Date): string {
+  const { year, month } = wibDateParts(d);
+  return `${year}-${String(month).padStart(2, "0")}`;
+}
+
+/** Bentuk kamar minimal utk menghitung batas kontrak kwitansi backfill. */
+interface ContractCapRoom {
+  contractDuration: string | null;
+  contractStart: Date | null;
+  contractEnd: Date | null;
+  nextBillingDate: Date | null;
+  tenant: { moveInAt: Date | null } | null;
+}
+
+/** BATAS KERAS KONTRAK — bulan periode MAKSIMAL yang sah dianggap terbayar
+ *  (dipakai backfill kwitansi & pembersihan kwitansi hantu):
+ *  bulan dari siklus TERAKHIR yang jatuh temponya SEBELUM anchor kontrak
+ *  (nextBillingDate/contractEnd). Siklus yang temponya tepat di anchor =
+ *  siklus BERJALAN — belum dibayar, bukan bukti pemasukan.
+ *
+ *  Laporan nyata (Kamar A-1): anchor "Tagihan Berikutnya 25 Jan 2027" → bulan
+ *  terbayar maksimal Desember 2026 — TIDAK BOLEH sampai Mei 2027
+ *  (#INV-202705-A-1-SYNC). Jatuh tempo akhir bulan (siklus berikutnya terbit
+ *  awal bulan, mis. anchor 1 Feb 2027) → Januari 2027 sah.
+ *
+ *  null = kamar tanpa anchor — tidak ada batas yang bisa diverifikasi. */
+function contractCapMonthOfRoom(room: ContractCapRoom): string | null {
+  const anchor = room.nextBillingDate ?? room.contractEnd ?? null;
+  if (!anchor) return null;
+  const start = room.tenant?.moveInAt ?? room.contractStart ?? null;
+  if (start && anchor.getTime() > start.getTime()) {
+    let cursor = new Date(start.getTime());
+    let last: Date | null = null;
+    let guard = 0;
+    while (cursor.getTime() < anchor.getTime() && guard < 240) {
+      last = new Date(cursor.getTime());
+      cursor = advanceOneCycle(cursor, room.contractDuration);
+      guard += 1;
+    }
+    return last ? wibMonthKey(last) : null;
+  }
+  // Tanpa jejak tanggal masuk yang valid — estimasi siklus terakhir sebelum
+  // anchor (pembayaran terjadi ± satu siklus sebelum jatuh tempo berikutnya).
+  return wibMonthKey(stepBackOneCycle(anchor, room.contractDuration));
+}
+
 export interface RenewInvoiceSyncResult {
   /** Invoice lunas BARU yang dibuatkan dari entri perpanjangan lama */
   created: number;
@@ -586,9 +633,11 @@ export async function syncMissingRentalIncome(
 //   • Anggaran per entri (claimed ≤ floor(amount / harga)): satu entri tidak
 //     pernah dipasangkan ke lebih banyak kwitansi daripada uangnya.
 //
-// Guard: maksimal RENEW_BACKFILL_MAX_MONTHS periode per entri. IDEMPOTEN:
-// @@unique(roomId+periodKey) + indeks invoice pre-load → dijalankan berapa
-// kali pun hasilnya sama; fail-open, tidak pernah menjatuhkan pemanggil.
+// Guard: maksimal RENEW_BACKFILL_MAX_MONTHS periode per entri + BATAS KERAS
+// KONTRAK (kwitansi backfill DILARANG melewati bulan siklus terbayar —
+// anchor nextBillingDate/contractEnd). IDEMPOTEN: @@unique(roomId+periodKey)
+// + indeks invoice pre-load → dijalankan berapa kali pun hasilnya sama;
+// fail-open, tidak pernah menjatuhkan pemanggil.
 // ─────────────────────────────────────────────────────────────────────────────
 export async function syncMissingRenewInvoices(
   propertyIds: string[],
@@ -596,6 +645,12 @@ export async function syncMissingRenewInvoices(
   const EMPTY_RESULT: RenewInvoiceSyncResult = { created: 0, markedPaid: 0, scanned: 0 };
   if (propertyIds.length === 0) return EMPTY_RESULT;
   try {
+    // 0) PEMBERSIHAN KWITANSI HANTU (self-heal cleanup) — hapus dulu invoice
+    //    ber-akhiran "-SYNC" yang periode bulannya melewati batas kontrak
+    //    penghuni aktif (mis. #INV-202705-A-1-SYNC padahal Tagihan Berikutnya
+    //    25 Jan 2027) agar tidak ikut terbaca sebagai riwayat/last-lunas.
+    await cleanupGhostSyncInvoices(propertyIds);
+
     // 1) SEMUA entri kas MASUK milik scope (+propertyId null utk data lama) —
     //    kolam bukti Metode A/B. Urut tanggal terlama dulu: settlement &
     //    pemetaan entri berurutan → bulan berurutan. Kandidat bukti sewa =
@@ -686,18 +741,35 @@ export async function syncMissingRenewInvoices(
     //    setelah kwitansi terakhirnya).
     const invoiceRows = await db.invoice.findMany({
       where: { propertyId: { in: propertyIds } },
-      select: { id: true, roomId: true, periodKey: true, status: true },
+      select: { id: true, roomId: true, periodKey: true, status: true, total: true },
     });
-    const invoiceIndex = new Map<string, { id: string; status: string }>();
+    const invoiceIndex = new Map<string, { id: string; status: string; total: number }>();
     const existingInvoiceIds = new Set<string>();
     const lastLunasPeriodByRoom = new Map<string, string>();
+    const lunasTotalByRoom = new Map<string, number>();
     for (const inv of invoiceRows) {
       existingInvoiceIds.add(inv.id);
-      invoiceIndex.set(`${inv.roomId}|${inv.periodKey}`, { id: inv.id, status: inv.status });
+      invoiceIndex.set(`${inv.roomId}|${inv.periodKey}`, {
+        id: inv.id,
+        status: inv.status,
+        total: inv.total,
+      });
       if (inv.status === "lunas") {
+        lunasTotalByRoom.set(inv.roomId, (lunasTotalByRoom.get(inv.roomId) ?? 0) + inv.total);
         const cur = lastLunasPeriodByRoom.get(inv.roomId);
         if (!cur || inv.periodKey > cur) lastLunasPeriodByRoom.set(inv.roomId, inv.periodKey);
       }
+    }
+
+    // Total pemasukan kas sewa per kamar (kolam bukti Metode A/B) — dasar
+    // guard anti-kwitansi-hantu berulang di ensureLunasInvoice: bila total kas
+    // kamar sudah "cukup" (≤ total kwitansi lunas), entri kas lama TIDAK boleh
+    // melahirkan kwitansi tambahan lagi — setiap rupiah sudah berkwitansi.
+    const kasTotalByRoom = new Map<string, number>();
+    for (const entry of rentalRows) {
+      const room = resolveRoomOf(entry);
+      if (!room) continue;
+      kasTotalByRoom.set(room.id, (kasTotalByRoom.get(room.id) ?? 0) + entry.amount);
     }
 
     // 4) Bulan siklus TERBAYAR per kamar (memoized, dihitung malas) — due <
@@ -764,6 +836,17 @@ export async function syncMissingRenewInvoices(
       return lastPaid ? all.filter((m) => m > lastPaid) : all;
     };
 
+    /** Batas kontrak kamar (memoized) — kwitansi backfill DILARANG melewati
+     *  bulan ini (lihat contractCapMonthOfRoom). */
+    const capMonthByRoom = new Map<string, string | null>();
+    const capMonthOf = (room: (typeof rooms)[number]): string | null => {
+      const cached = capMonthByRoom.get(room.id);
+      if (cached !== undefined) return cached;
+      const cap = contractCapMonthOfRoom(room);
+      capMonthByRoom.set(room.id, cap);
+      return cap;
+    };
+
     // ── Anggaran per entri — satu entri kas tak boleh dipasangkan ke lebih
     //    banyak kwitansi daripada uangnya (floor(amount / harga kamar)). Metode
     //    A & B berbagi pembukuan ini agar tidak saling melampaui.
@@ -792,6 +875,14 @@ export async function syncMissingRenewInvoices(
       const indexKey = `${room.id}|${periodKey}`;
       const existing = invoiceIndex.get(indexKey);
       if (existing?.status === "lunas") return false; // kwitansi sudah ada — idempoten
+      // GUARD ANTI-KWITANSI-HANTU BERULANG (laporan pemilik): bila total
+      // pemasukan kas sewa kamar ini sudah "cukup" (≤ total kwitansi lunas
+      // yang sudah ada), SATU entri kas lama TIDAK boleh melahirkan kwitansi
+      // tambahan berulang (#INV-…-SYNC, -2, …) — setiap rupiah kas kamar ini
+      // sudah punya kwitansinya; tunggu pembayaran BARU di Buku Kas.
+      if ((kasTotalByRoom.get(room.id) ?? 0) <= (lunasTotalByRoom.get(room.id) ?? 0)) {
+        return false;
+      }
       try {
         if (existing) {
           // Tagihan periode itu sudah ada (draft/belum bayar/menunggak) —
@@ -800,29 +891,37 @@ export async function syncMissingRenewInvoices(
             where: { id: existing.id },
             data: { status: "lunas", paidAt, dayOffset: null },
           });
-          invoiceIndex.set(indexKey, { id: existing.id, status: "lunas" });
+          invoiceIndex.set(indexKey, {
+            id: existing.id,
+            status: "lunas",
+            total: existing.total,
+          });
           markedPaid += 1;
+          lunasTotalByRoom.set(
+            room.id,
+            (lunasTotalByRoom.get(room.id) ?? 0) + (existing.total ?? 0),
+          );
         } else {
           const [yy, mm] = periodKey.split("-").map(Number);
           if (!yy || !mm) return false;
           // Id beres: "#INV-202612-02-10" persis bila bebas; kalau sudah
-          // dipakai → suffix -SYNC, lalu -2/-3 (arsip tidak pernah tertimpa).
+          // dipakai → suffix angka -2, -3, … (arsip tidak pernah tertimpa).
           const baseInvoiceId = `#INV-${periodKey.replace("-", "")}-${nomorOf(room)}`;
+          const idTaken = async (id: string): Promise<boolean> =>
+            usedIds.has(id) ||
+            existingInvoiceIds.has(id) ||
+            !!(await db.invoice.findUnique({ where: { id }, select: { id: true } }));
           let invoiceId = opts?.forceId ?? baseInvoiceId;
-          if (
-            usedIds.has(invoiceId) ||
-            existingInvoiceIds.has(invoiceId) ||
-            (await db.invoice.findUnique({ where: { id: invoiceId }, select: { id: true } }))
-          ) {
-            invoiceId = `${baseInvoiceId}-SYNC`;
+          if (await idTaken(invoiceId)) {
+            // Suffix angka (-2, -3, …) — arsip tidak pernah tertimpa. (Dulu
+            // "-SYNC"; suffix itu kini hanya penanda hasil backfill LAMA
+            // untuk pembersihan kwitansi hantu — kwitansi baru tidak lagi
+            // memakainya.)
             let seq = 2;
-            while (
-              usedIds.has(invoiceId) ||
-              existingInvoiceIds.has(invoiceId) ||
-              (await db.invoice.findUnique({ where: { id: invoiceId }, select: { id: true } }))
-            ) {
-              invoiceId = `${baseInvoiceId}-${seq}`;
+            invoiceId = `${baseInvoiceId}-${seq}`;
+            while (await idTaken(invoiceId)) {
               seq += 1;
+              invoiceId = `${baseInvoiceId}-${seq}`;
             }
           }
           usedIds.add(invoiceId);
@@ -846,8 +945,9 @@ export async function syncMissingRenewInvoices(
               lines: { create: [{ label: "Sewa Kamar", amount: room.price }] },
             },
           });
-          invoiceIndex.set(indexKey, { id: invoiceId, status: "lunas" });
+          invoiceIndex.set(indexKey, { id: invoiceId, status: "lunas", total: room.price });
           created += 1;
+          lunasTotalByRoom.set(room.id, (lunasTotalByRoom.get(room.id) ?? 0) + room.price);
         }
         const curLast = lastLunasPeriodByRoom.get(room.id);
         if (!curLast || periodKey > curLast) lastLunasPeriodByRoom.set(room.id, periodKey);
@@ -919,6 +1019,15 @@ export async function syncMissingRenewInvoices(
         months = continuationMonthsOf(room);
       }
       if (months.length === 0) continue; // tak ada periode yang bisa dipasangkan
+
+      // BATAS KERAS KONTRAK (laporan kwitansi hantu #INV-202705-…-SYNC):
+      // kwitansi backfill DILARANG menerbitkan periode bulan yang MELEWATI
+      // siklus terbayar kontrak penghuni (Tagihan Berikutnya). Token periode
+      // di deskripsi entri lama bisa menunjuk bulan kontrak yang sudah
+      // dipangkas/diperbaiki — sisanya dibuang di sini, apa pun sumbernya.
+      const capMonth = capMonthOf(room);
+      if (capMonth) months = months.filter((m) => m <= capMonth);
+      if (months.length === 0) continue;
 
       // Sanity: cap bulan, anggaran entri, dan tidak melebihi nominal tercatat.
       const capped = months.slice(0, RENEW_BACKFILL_MAX_MONTHS);
@@ -1007,5 +1116,78 @@ export async function syncMissingRenewInvoices(
     // Fail-open — self-heal kwitansi tidak pernah menjatuhkan endpoint pemanggil
     console.error("[cash-sync] backfill kwitansi perpanjangan gagal (diabaikan):", err);
     return EMPTY_RESULT;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PEMBERSIHAN KWITANSI HANTU (self-heal cleanup)
+//
+// Laporan pemilik (Kamar A-1): kwitansi perpanjangan baru benar
+// (#INV-202612-A-1 · Terbit 28 Nov 2026), TETAPI tombol "Lihat Kwitansi
+// Terakhir" membuka #INV-202705-A-1-SYNC · Periode Mei 2027 — padahal
+// "Tagihan Berikutnya" kontrak penghuni hanya sampai 25 Jan 2027. Sisa
+// sinkronisasi lama sebelum batas kontrak ada.
+//
+// Aturan: invoice ber-akhiran "-SYNC" (penanda hasil backfill lama — kwitansi
+// baru tidak lagi memakai suffix ini) yang periode bulannya MELEWATI batas
+// kontrak penghuni AKTIF (nextBillingDate/contractEnd) dihapus otomatis.
+// Entri kas sumber TIDAK disentuh — pemasukan riil tetap tercatat di Buku
+// Kas; yang dihapus kwitansi hantunya saja. Kamar kosong & kamar tanpa
+// anchor tidak diutak-atik (riwayat dijaga). Idempoten: dijalankan berulang
+// aman (hapus kedua = 0 baris). Fail-open, tidak pernah menjatuhkan pemanggil.
+// ─────────────────────────────────────────────────────────────────────────────
+export async function cleanupGhostSyncInvoices(propertyIds: string[]): Promise<number> {
+  if (propertyIds.length === 0) return 0;
+  try {
+    const ghosts = await db.invoice.findMany({
+      where: {
+        id: { endsWith: "-SYNC" },
+        OR: [{ propertyId: { in: propertyIds } }, { propertyId: "" }],
+      },
+      select: { id: true, roomId: true, periodKey: true },
+    });
+    if (ghosts.length === 0) return 0;
+
+    // Batas kontrak per kamar — HANYA kamar ber-penghuni aktif (laporan:
+    // "melewati nextBillingDate penghuni aktif"). Kamar kosong dibiarkan.
+    const rooms = await db.room.findMany({
+      where: { propertyId: { in: propertyIds } },
+      select: {
+        id: true,
+        contractDuration: true,
+        contractStart: true,
+        contractEnd: true,
+        nextBillingDate: true,
+        tenant: { select: { moveInAt: true } },
+      },
+    });
+    const capByRoom = new Map<string, string>();
+    for (const room of rooms) {
+      if (!room.tenant) continue; // hanya penghuni aktif
+      const cap = contractCapMonthOfRoom(room);
+      if (cap) capByRoom.set(room.id, cap);
+    }
+
+    let deleted = 0;
+    for (const ghost of ghosts) {
+      const cap = capByRoom.get(ghost.roomId);
+      if (!cap) continue; // kamar kosong / tanpa anchor — biarkan
+      if (ghost.periodKey <= cap) continue; // masih dalam kontrak — kwitansi sah
+      await db.invoice
+        .delete({ where: { id: ghost.id } })
+        .then(() => {
+          deleted += 1;
+        })
+        .catch(() => null); // hilang dimakan request paralel — bukan gagal
+    }
+    if (deleted > 0) {
+      console.log(
+        `[cash-sync] pembersihan kwitansi hantu -SYNC: ${deleted} dihapus (melewati batas kontrak)`,
+      );
+    }
+    return deleted;
+  } catch (err) {
+    console.error("[cash-sync] pembersihan kwitansi hantu gagal (diabaikan):", err);
+    return 0;
   }
 }

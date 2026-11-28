@@ -52,6 +52,11 @@ export interface Invoice {
   /** menunggak = H+n (overdue), jatuhTempo = H-n (due in n days) */
   dayOffset?: number;
   paidAt?: string;
+  /** yyyyMMdd — tanggal bayar sortable; "Kwitansi Terakhir" memprioritaskan
+   *  paidAt DESC (tanggal pembayaran riil), bukan sekadar periode bulan. */
+  paidAtSort?: number;
+  /** ISO createdAt — tie-break kwitansi yang terbit paling akhir. */
+  createdAtISO?: string;
   // ── Sewa harian (Villa/Homestay) — terisi bila invoice lahir dari check-in harian
   checkIn?: string; // label "1 Okt 2026"
   checkOut?: string; // label "3 Okt 2026"
