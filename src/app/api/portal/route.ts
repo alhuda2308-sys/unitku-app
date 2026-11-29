@@ -10,7 +10,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { db } from "@/lib/prisma";
 import { DEMO_OWNER_ID } from "@/lib/auth/config";
 import { ensureSchema } from "@/lib/server/schema";
-import { toClientAnnouncement, toClientInvoice, toClientRoom } from "@/lib/server/mappers";
+import { toClientAnnouncement, toClientInvoice, toClientRoom, invoiceCycleOfRoom } from "@/lib/server/mappers";
 import { deriveRoomStatus } from "@/lib/room-status";
 
 export const dynamic = "force-dynamic";
@@ -77,7 +77,15 @@ export async function GET(request: NextRequest) {
     return NextResponse.json(
       {
         room: clientRoom,
-        invoices: invoices.map((i) => toClientInvoice(i, tenant.room.nomor ?? tenant.roomId)),
+        invoices: invoices.map((i) =>
+          toClientInvoice(
+            i,
+            tenant.room.nomor ?? tenant.roomId,
+            // Siklus tagihan penyewa — label periode kwitansi portal sinkron
+            // dgn hari siklus (nextBillingDate/masuk): "25 Des 2026 – 24 Jan 2027".
+            invoiceCycleOfRoom({ ...tenant.room, tenant }),
+          ),
+        ),
         propertyName: property.name,
         // Banner pengumuman aktif — penyewa melihat yang sama di perangkat mana pun
         announcements: announcements.map(toClientAnnouncement),

@@ -69,6 +69,7 @@ import {
   buildMonthOptions,
   periodLabelFromKey,
   periodShortLabel,
+  type Invoice,
 } from "@/lib/kost-invoices";
 import {
   defaultPeriod,
@@ -87,6 +88,8 @@ import {
 } from "@/lib/cash-period";
 import {
   applyRentalIncomeDedup,
+  normalizeRoomKey,
+  periodMonthsFromDescription,
   rentalPeriodBadgeLabel,
   rentalPrimaryMonthOf,
 } from "@/lib/cash-dedup";
@@ -108,6 +111,14 @@ interface KasViewProps {
    *  gagal/tidak tersedia (mode staf). Auto-sync juga berjalan saat Buku Kas
    *  dimuat (GET /api/cash) — tombol ini utk kepastian manual pemilik. */
   onSyncRooms?: (range: { fromISO: string | null; toISO: string | null }) => Promise<number | null>;
+  /** Daftar tagihan aktif (Tagihan & Invoice) — sumber pasangan KWITANSI:
+   *  pemasukan sewa yang cocok dgn invoice lunas menampilkan chip Kwitansi
+   *  di kolom Nota/Bukti yang membuka pratinjau kwitansi langsung di sini. */
+  invoices?: Invoice[];
+  /** Buka pratinjau kwitansi digital (modal ReceiptPaper + Cetak/PDF + WA)
+   *  utk invoice terpasang — diteruskan ke modal di halaman dashboard tanpa
+   *  berpindah ke Tagihan & Invoice. */
+  onViewReceipt?: (invoice: Invoice) => void;
   /** Nama properti aktif — kop laporan cetak */
   propertyName: string;
   /** Role sesi staf aktif — null/undefined = owner penuh */
@@ -194,6 +205,8 @@ export function KasView({
   onUpdateExpense,
   onDeleteEntry,
   onSyncRooms,
+  invoices,
+  onViewReceipt,
   propertyName,
   staffRole = null,
 }: KasViewProps) {
@@ -221,6 +234,53 @@ export function KasView({
     const s = String(sort).padStart(8, "0");
     return `${s.slice(0, 4)}-${s.slice(4, 6)}`;
   };
+
+  /** ── PASANGAN KWITANSI per entri kas (entryId → Invoice) ──────────────────
+   *  Pemasukan sewa yang punya pasangan invoice lunas menampilkan chip
+   *  "Kwitansi" di kolom Nota/Bukti — klik membuka pratinjau kwitansi digital
+   *  langsung di Buku Kas. Dua lapis pencocokan (paritas server cash-sync):
+   *   1. LANGSUNG — entri lahir BERSAMA invoice-nya (id deterministik
+   *      "KM-AUTO-INV-<invoiceId tanpa #>" dari Tandai Lunas/check-in/perpanjang
+   *      & self-heal PASS 1) → id invoice dipegasikan kembali.
+   *   2. KAMAR + PERIODE — entri perpanjangan/backfill/manual tanpa id invoice:
+   *      nomor "Kamar <x>" di deskripsi (ternormalisasi "02-10" ≡ "2-10") +
+   *      bulan periode di token "(Sewa …)/(Periode …)" (fallback bulan tanggal
+   *      entri) → invoice lunas kamar & periode yang sama; nominal persis
+   *      diprioritaskan. */
+  const receiptByEntryId = useMemo(() => {
+    const map = new Map<string, Invoice>();
+    if (!invoices || invoices.length === 0) return map;
+    const byId = new Map(invoices.map((i) => [i.id, i]));
+    const paidCandidates = invoices.filter(
+      (i) => i.status === "lunas" || i.status === "verifikasi",
+    );
+    for (const e of dedupedEntries) {
+      if (e.type !== "masuk") continue;
+      // 1) Pasangan langsung — autoCashId(invoiceId) = "KM-AUTO-INV-…"
+      if (e.id.startsWith("KM-AUTO-INV-")) {
+        const invoiceId = `#${e.id.slice("KM-AUTO-".length)}`;
+        const inv = byId.get(invoiceId);
+        if (inv) {
+          map.set(e.id, inv);
+          continue;
+        }
+      }
+      // 2) Pasangan via nomor kamar & periode di deskripsi
+      if (e.category !== "Sewa Kamar") continue;
+      const nomorMatch = /kamar\s+([0-9A-Za-z]+(?:-[0-9A-Za-z]+)*)/i.exec(e.description);
+      if (!nomorMatch) continue;
+      const nomorKey = normalizeRoomKey(nomorMatch[1]);
+      if (!nomorKey) continue;
+      const months = periodMonthsFromDescription(e.description);
+      const month = months[0] ?? monthKeyOfSort(e.dateSort);
+      const candidates = paidCandidates.filter(
+        (i) => normalizeRoomKey(i.roomNomor ?? i.roomId) === nomorKey && i.periodKey === month,
+      );
+      if (candidates.length === 0) continue;
+      map.set(e.id, candidates.find((i) => i.total === e.amount) ?? candidates[0]);
+    }
+    return map;
+  }, [dedupedEntries, invoices]);
 
   /** Opsi bulan = jendela standar (1 depan + 3 belakang) + SEMUA bulan yang
    *  benar-benar berisi transaksi — pembayaran di luar jendela (mis. Okt 2026
@@ -786,7 +846,9 @@ export function KasView({
             </tr>
           </thead>
           <tbody>
-            {filteredEntries.map((e) => (
+            {filteredEntries.map((e) => {
+              const receiptInv = onViewReceipt ? (receiptByEntryId.get(e.id) ?? null) : null;
+              return (
               <tr key={e.id} className="border-b border-border last:border-0 hover:bg-zinc-50/70">
                 <td className="whitespace-nowrap py-2 pl-4 pr-3 text-[12.5px] tabular-nums text-zinc-700">
                   {e.dateLabel}
@@ -822,7 +884,20 @@ export function KasView({
                   {formatIDR(e.amount)}
                 </td>
                 <td className="px-3 py-2">
-                  {e.attachment ? (
+                  {/* Kwitansi digital — pasangan invoice lunas pemasukan sewa:
+                      chip emerald membuka pratinjau kwitansi langsung di sini
+                      (tanpa pindah ke Tagihan & Invoice) */}
+                  {receiptInv ? (
+                    <button
+                      onClick={() => onViewReceipt?.(receiptInv)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[12.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100"
+                      aria-label={`Lihat kwitansi ${receiptInv.id}`}
+                      title={`Kwitansi ${receiptInv.id} · Periode ${receiptInv.periodLabel} — pratinjau, cetak PDF & kirim WA`}
+                    >
+                      <ReceiptText className="size-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                      Kwitansi
+                    </button>
+                  ) : e.attachment ? (
                     <button
                       onClick={() => setPreview(e)}
                       className="inline-flex items-center gap-1.5 rounded-md border border-border bg-zinc-50 p-1 pr-2 text-[12.5px] text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
@@ -857,6 +932,12 @@ export function KasView({
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end" className="w-48">
+                      {receiptInv && (
+                        <DropdownMenuItem onClick={() => onViewReceipt?.(receiptInv)} className="text-[13px]">
+                          <ReceiptText className="size-3.5 text-emerald-600" strokeWidth={1.75} />
+                          Lihat Kwitansi
+                        </DropdownMenuItem>
+                      )}
                       {e.attachment && (
                         <DropdownMenuItem onClick={() => setPreview(e)} className="text-[13px]">
                           <ReceiptText className="size-3.5 text-zinc-700" strokeWidth={1.75} />
@@ -865,7 +946,7 @@ export function KasView({
                       )}
                       {canModify && (
                         <>
-                          {e.attachment && <DropdownMenuSeparator />}
+                          {(receiptInv || e.attachment) && <DropdownMenuSeparator />}
                           {e.type === "keluar" && (
                             <DropdownMenuItem
                               onClick={() => {
@@ -891,7 +972,8 @@ export function KasView({
                   </DropdownMenu>
                 </td>
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
 
@@ -914,7 +996,9 @@ export function KasView({
 
       {/* ── Mobile: kartu vertikal transaksi ── */}
       <div className="space-y-2.5 md:hidden">
-        {filteredEntries.map((e) => (
+        {filteredEntries.map((e) => {
+          const receiptInv = onViewReceipt ? (receiptByEntryId.get(e.id) ?? null) : null;
+          return (
           <div key={e.id} className="rounded-lg border border-border bg-white p-3.5">
             <div className="flex items-start justify-between gap-3">
               <div className="flex min-w-0 items-start gap-2.5">
@@ -949,6 +1033,17 @@ export function KasView({
                   {formatIDR(e.amount)}
                 </p>
                 <div className="flex items-center gap-1">
+                  {/* Chip kwitansi digital — pasangan invoice lunas */}
+                  {receiptInv && (
+                    <button
+                      onClick={() => onViewReceipt?.(receiptInv)}
+                      className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-1 text-[11.5px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-100"
+                      aria-label={`Lihat kwitansi ${receiptInv.id}`}
+                    >
+                      <ReceiptText className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+                      Kwitansi
+                    </button>
+                  )}
                   {e.attachment && (
                     <button
                       onClick={() => setPreview(e)}
@@ -963,7 +1058,7 @@ export function KasView({
                       )}
                     </button>
                   )}
-                  {(canModify || e.attachment) && (
+                  {(canModify || e.attachment || receiptInv) && (
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
                         <Button
@@ -976,6 +1071,12 @@ export function KasView({
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end" className="w-48">
+                        {receiptInv && (
+                          <DropdownMenuItem onClick={() => onViewReceipt?.(receiptInv)} className="text-[13px]">
+                            <ReceiptText className="size-3.5 text-emerald-600" strokeWidth={1.75} />
+                            Lihat Kwitansi
+                          </DropdownMenuItem>
+                        )}
                         {e.attachment && (
                           <DropdownMenuItem onClick={() => setPreview(e)} className="text-[13px]">
                             <ReceiptText className="size-3.5 text-zinc-700" strokeWidth={1.75} />
@@ -984,7 +1085,7 @@ export function KasView({
                         )}
                         {canModify && (
                           <>
-                            {e.attachment && <DropdownMenuSeparator />}
+                            {(receiptInv || e.attachment) && <DropdownMenuSeparator />}
                             {e.type === "keluar" && (
                               <DropdownMenuItem
                                 onClick={() => {
@@ -1013,7 +1114,8 @@ export function KasView({
               </div>
             </div>
           </div>
-        ))}
+          );
+        })}
 
         {filteredEntries.length === 0 && (
           <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-border bg-white px-6 py-10 text-center">

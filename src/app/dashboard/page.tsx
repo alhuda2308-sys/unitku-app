@@ -96,7 +96,7 @@ import {
   buildReceiptWaMessage,
   currentPeriodKey,
   periodKeyOf,
-  periodLabelFromKey,
+  cyclePeriodLabel,
   periodShortLabel,
   type Invoice,
   type InvoiceLine,
@@ -226,6 +226,29 @@ function formatPhone(digits: string): string {
   const rest = digits.slice(3);
   const groups = rest.match(/.{1,4}/g) ?? [];
   return [head, ...groups].join("-");
+}
+
+/**
+ * Tanggal siklus tagihan penghuni (1–31) dari kamar — dasar label periode sewa
+ * sadar-siklus di kwitansi demo ("25 Des 2026 – 24 Jan 2027" sinkron dgn
+ * Tagihan Berikutnya). Anchor = nextBillingDate (hari tempo siklus berulang —
+ * paritas invoiceCycleOfRoom server), fallback tanggal masuk penghuni.
+ * Tanpa anchor valid / tanggal 1 → null (label kalender dipakai).
+ */
+function cycleDayOfRoom(room: Room): number | null {
+  const anchor = room.nextBillingDate?.trim();
+  if (anchor && anchor !== "—") {
+    const d = parseDateLabel(anchor);
+    if (!Number.isNaN(d.getTime())) return d.getDate();
+  }
+  const masuk = room.tenant?.moveInDate?.trim();
+  if (!masuk || masuk === "—") return null;
+  try {
+    const d = parseDateLabel(masuk);
+    return Number.isNaN(d.getTime()) ? null : d.getDate();
+  } catch {
+    return null;
+  }
 }
 
 /** Harga add-on check-in (demo) — cermin daftar ADDONS di checkin-modal agar
@@ -1347,6 +1370,7 @@ export default function IndoKostPage() {
     const now = new Date();
     const todayLabel = dateToLabel(now);
     const periodKey = stateInv?.periodKey ?? currentPeriodKey();
+    const cycleDay = cycleDayOfRoom(room);
     const inv: Invoice =
       stateInv ?? {
         id: `#INV-${periodKey.replace("-", "")}-${roomId}`,
@@ -1354,7 +1378,9 @@ export default function IndoKostPage() {
         tenantName: room.tenant?.name ?? null,
         tenantPhone: room.tenant?.phone ?? null,
         roomType: room.type,
-        periodLabel: periodLabelFromKey(periodKey),
+        // Label sadar-siklus masuk ("25 Des 2026 – 24 Jan 2027") — paritas
+        // mapper server; tanggal 1 tetap kalender "1 Des – 31 Des 2026".
+        periodLabel: cyclePeriodLabel(periodKey, cycleDay, room.contract?.duration),
         periodKey,
         dueDate: todayLabel,
         lines: [{ label: "Sewa Kamar", amount: room.price }],
@@ -2146,7 +2172,14 @@ export default function IndoKostPage() {
               tenantName: room.tenant?.name ?? null,
               tenantPhone: room.tenant?.phone ?? null,
               roomType: room.type,
-              periodLabel: periodLabelFromKey(periodKey),
+              // Label sadar-siklus masuk (paritas mapper server): ujung periode
+              // sinkron "Tagihan Berikutnya" kontrak (25 Okt masuk → siklus Des
+              // 2026 = "25 Des 2026 – 24 Jan 2027").
+              periodLabel: cyclePeriodLabel(
+                periodKey,
+                cycleDayOfRoom(room),
+                room.contract?.duration,
+              ),
               periodKey,
               dueDate: dateToLabel(due),
               lines: [{ label: "Sewa Kamar", amount: price }],
@@ -3761,6 +3794,11 @@ export default function IndoKostPage() {
                 onUpdateExpense={handleUpdateExpense}
                 onDeleteEntry={handleDeleteEntry}
                 onSyncRooms={handleSyncCashRooms}
+                // Chip "Kwitansi" di kolom Nota/Bukti — pemasukan sewa berpasangan
+                // invoice lunas membuka pratinjau kwitansi digital langsung di
+                // Buku Kas (modal sama dgn alur perpanjangan: cetak PDF & WA).
+                invoices={invoices}
+                onViewReceipt={(inv) => setRenewReceipt(inv)}
                 propertyName={property}
                 staffRole={staffSession?.role ?? null}
               />

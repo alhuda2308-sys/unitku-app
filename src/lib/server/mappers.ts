@@ -9,6 +9,7 @@
 
 import { dateToLabel, MONTH_NAMES, type Room as ClientRoom, type Tenant as ClientTenant } from "@/lib/kost-data";
 import { dateSortFromLabel } from "@/lib/kost-cashflow";
+import { cyclePeriodLabel } from "@/lib/kost-invoices";
 import type { Invoice as ClientInvoice, InvoiceStatus, InvoiceLine as ClientInvoiceLine } from "@/lib/kost-invoices";
 import type { CashEntry as ClientCashEntry } from "@/lib/kost-cashflow";
 import type { Ticket as ClientTicket, TicketContact } from "@/lib/ticket-data";
@@ -22,12 +23,46 @@ export function toClientInvoiceLine(line: InvoiceLine): ClientInvoiceLine {
   return { label: line.label, amount: line.amount };
 }
 
+/**
+ * Siklus penghuni kamar utk label periode sadar-siklus kwitansi — hari siklus
+ * diambil dari ANCHOR TAGIHAN (nextBillingDate — hari tempo siklus berulang)
+ * lalu fallback tanggal masuk penyewa/ kontrak. Memakai nextBillingDate
+ * menjamin ujung periode kwitansi = "Tagihan Berikutnya − 1 hari" 100%
+ * sinkron dgn kartu kontrak, termasuk kamar yang hari siklusnya disetel
+ * berbeda dari tanggal masuknya. null = tanpa anchor valid (tanggal 1 atau
+ * data lama) → label kalender tersimpan dipakai.
+ */
+export function invoiceCycleOfRoom(room: {
+  nextBillingDate: Date | null;
+  contractDuration: string | null;
+  tenant?: { moveInAt: Date | null } | null;
+}): { day: number; duration: string | null } | null {
+  const day =
+    room.nextBillingDate?.getDate() ??
+    room.tenant?.moveInAt?.getDate() ??
+    0;
+  if (!day || day <= 1) return null;
+  return { day, duration: room.contractDuration };
+}
+
 export function toClientInvoice(
   invoice: Invoice & { lines?: InvoiceLine[] },
   // Nomor kamar murni (tanpa suffix) — di-resolve route dari kolom rooms.nomor
   // agar UI menampilkan "Kamar A-1", bukan kunci internal rooms.id
   roomNomor?: string | null,
+  // ── Siklus penghuni (tanggal masuk) — SINKRON LABEL PERIODE DGN KONTRAK ──
+  // Bila dikirim, periodLabel dihitung ulang SAAT BACA mengikuti tanggal
+  // siklus masuk penghuni (mis. masuk 25 Okt + siklus Des 2026 → "25 Des
+  // 2026 – 24 Jan 2027"; ujungnya sinkron dgn "Tagihan Berikutnya: 25 Jan
+  // 2027"). Tanpa itu → label kalender tersimpan dipakai apa adanya.
+  cycle?: { day: number; duration: string | null } | null,
 ): ClientInvoice {
+  const dailyStay =
+    invoice.nights != null && invoice.checkIn != null && invoice.checkOut != null;
+  const periodLabel =
+    !dailyStay && cycle && cycle.day > 1
+      ? cyclePeriodLabel(invoice.periodKey, cycle.day, cycle.duration)
+      : invoice.periodLabel;
   return {
     id: invoice.id,
     roomId: invoice.roomId,
@@ -36,7 +71,7 @@ export function toClientInvoice(
     tenantName: invoice.tenantName,
     tenantPhone: invoice.tenantPhone,
     roomType: invoice.roomType ?? "",
-    periodLabel: invoice.periodLabel,
+    periodLabel,
     periodKey: invoice.periodKey,
     dueDate: invoice.dueDate ? dateToLabel(invoice.dueDate) : "",
     lines: (invoice.lines ?? []).map(toClientInvoiceLine),

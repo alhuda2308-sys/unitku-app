@@ -12,6 +12,7 @@
 
 import { MONTH_NAMES } from "./kost-data";
 import { BRAND_WA_FOOTER } from "./brand";
+import { advanceOneCycle } from "./room-status";
 
 export type InvoiceStatus =
   | "belumBayar" // baru di-generate, belum jatuh tempo
@@ -96,6 +97,52 @@ export function periodLabelFromKey(key: string): string {
   if (!y || !m) return key;
   const lastDay = new Date(y, m, 0).getDate();
   return `1 ${MONTH_NAMES[m - 1]} – ${lastDay} ${MONTH_NAMES[m - 1]} ${y}`;
+}
+
+const CYCLE_DAY_MS = 86_400_000;
+
+/**
+ * ── Label periode sewa SADAR-SIKLUS PENGHUNI (sinkron tanggal masuk) ────────
+ * Label kalender ("1 Des – 31 Des 2026") tidak cocok utk penghuni yang masuk
+ * di tanggal tengah bulan: kontrak mulai 25 Okt 2026 → siklus bulanan
+ * berjalan 25 → 24, sehingga pembayaran siklus Des 2026 menutup masa sewa
+ * "25 Des 2026 – 24 Jan 2027" — dan ujungnya 24 Jan 2027 sinkron 100% dgn
+ * "Tagihan Berikutnya: 25 Jan 2027" di kartu kontrak.
+ *
+ * Aturan (murni fungsi — client & server aman):
+ *   • mulai  = tanggal siklus (hari masuk penghuni) pada bulan `periodKey`
+ *     (clamp ujung bulan — masuk 31 Okt, siklus Feb → mulai 28 Feb);
+ *   • akhir  = sehari sebelum siklus berikutnya (mengikuti `contractDuration`
+ *     — Bulanan +1 bln, Per 3 Bulan +3, Tahunan +12, Mingguan +7 hari);
+ *   • masuk tanggal 1 (atau `cycleDay` tak valid) → format kalender lama
+ *     "1 Des – 31 Des 2026" persis seperti sebelumnya.
+ * Sewa harian (check-in/check-out per malam) TIDAK lewat fungsi ini —
+ * labelnya rentang menginap yang tersimpan sendiri di invoice.
+ */
+export function cyclePeriodLabel(
+  periodKey: string,
+  cycleDay: number | null | undefined,
+  contractDuration?: string | null,
+): string {
+  const fallback = periodLabelFromKey(periodKey);
+  const day = typeof cycleDay === "number" ? Math.floor(cycleDay) : 0;
+  if (day <= 1 || day > 31) return fallback; // tanggal 1 = siklus kalender — label lama
+  const [y, m] = periodKey.split("-").map(Number);
+  if (!y || !m || m < 1 || m > 12) return fallback;
+  const lastDayOfMonth = new Date(y, m, 0).getDate();
+  const start = new Date(y, m - 1, Math.min(day, lastDayOfMonth));
+  const nextCycleStart = advanceOneCycle(start, contractDuration);
+  const end = new Date(nextCycleStart.getTime() - CYCLE_DAY_MS);
+  if (end.getTime() <= start.getTime()) return fallback;
+  const sameMonth =
+    start.getMonth() === end.getMonth() && start.getFullYear() === end.getFullYear();
+  if (sameMonth) {
+    // Gaya ringkas dalam satu bulan: "25 Des – 31 Des 2026"
+    const month = MONTH_NAMES[start.getMonth()];
+    return `${start.getDate()} ${month} – ${end.getDate()} ${month} ${end.getFullYear()}`;
+  }
+  // Menyilang bulan/tahun: "25 Des 2026 – 24 Jan 2027"
+  return `${start.getDate()} ${MONTH_NAMES[start.getMonth()]} ${start.getFullYear()} – ${end.getDate()} ${MONTH_NAMES[end.getMonth()]} ${end.getFullYear()}`;
 }
 
 /** "2026-09" → "September 2026" (nama bulan penuh — template WA) */

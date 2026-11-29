@@ -984,6 +984,52 @@ export async function syncMissingRenewInvoices(
       entry.description = updated;
     };
 
+    // ── PEMANGKASAN TOKEN PERIODE MELEWATI KONTRAK (self-heal deskripsi) ──────
+    // Sisa kwitansi hantu tidak hanya di invoice — token "(Periode …)" di
+    // deskripsi entri kas otomatis perpanjangan/backfill (KM-AUTO-RENEW-… /
+    // KM-ROOMSYNC…) bisa ikut menunjuk bulan MELEWATI batas kontrak aktif
+    // (mis. "Periode Mei 2027" padahal Tagihan Berikutnya 25 Jan 2027). Badge
+    // "Periode Mei 2027" di Buku Kas lahir dari token itu (cash-dedup.ts).
+    //
+    // Perbaikan: token ditulis ulang HANYA memuat bulan ≤ batas kontrak kamar
+    // (contractCapMonthOfRoom) — badge kembali dalam kontrak, atribusi bulan
+    // Buku Kas akurat, dan Metode A/B tidak lagi melihat periode hantu dari
+    // token tsb. UANG TIDAK dihapus — pemasukan riil tetap tercatat (hanya
+    // teks periodenya dibenarkan). Entri manual pemilik (KM-###/KX-…) TIDAK
+    // disentuh. Idempoten: run berikutnya melihat semua token ≤ cap → lewat.
+    for (const entry of rentalRows) {
+      const isAutoBackfillId =
+        entry.id.startsWith("KM-AUTO-RENEW-") || entry.id.startsWith("KM-ROOMSYNC");
+      if (!isAutoBackfillId) continue;
+      const tokens = periodMonthsFromDescription(entry.description ?? "");
+      if (tokens.length === 0) continue;
+      const entryRoom = resolveRoomOf(entry);
+      if (!entryRoom) continue;
+      const cap = capMonthOf(entryRoom);
+      if (!cap) continue;
+      const within = tokens.filter((m) => m <= cap);
+      if (within.length === tokens.length) continue; // semua dalam kontrak — utuh
+      const base =
+        (entry.description ?? "")
+          .replace(/\s*\(\s*(?:Sewa|Periode)\s+[^()]*\)\s*/gi, " ")
+          .replace(/\s+/g, " ")
+          .trim() || "Pembayaran sewa";
+      const span =
+        within.length === 0
+          ? null
+          : within.length === 1
+            ? periodShortLabel(within[0])
+            : `${periodShortLabel(within[0])} – ${periodShortLabel(within[within.length - 1])}`;
+      const updated = span ? `${base} (Periode ${span})` : base;
+      await db.cashEntry
+        .update({ where: { id: entry.id }, data: { description: updated } })
+        .catch(() => null); // pemangkasan — kegagalan tak menjatuhkan sync
+      entry.description = updated;
+      console.log(
+        `[cash-sync] token periode entri ${entry.id} dipangkas ke dalam kontrak (≤ ${cap})`,
+      );
+    }
+
     // ── METODE A — dari seluruh pemasukan sewa di Buku Kas ──────────────────
     // Setiap entri sewa (apa pun id/kategorinya) yang bisa dipasangkan ke kamar
     // aktif wajib punya kwitansi lunas utk periodenya: token deskripsi →

@@ -24,7 +24,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { Prisma } from "@prisma/client";
 import { db } from "@/lib/prisma";
 import { ensureSeedForUser } from "@/lib/server/seed";
-import { toClientCashEntry, toClientInvoice, toClientRoom } from "@/lib/server/mappers";
+import { toClientCashEntry, toClientInvoice, toClientRoom, invoiceCycleOfRoom } from "@/lib/server/mappers";
 import { getAuthUser } from "@/lib/auth/server";
 import {
   getOwnedPropertyIds,
@@ -78,19 +78,39 @@ export async function GET(request: NextRequest) {
       include: INVOICE_INCLUDE,
       orderBy: [{ periodKey: "desc" }, { roomId: "asc" }],
     });
-    // Label kamar murni — kunci internal rooms.id tidak pernah ditampilkan
+    // Label kamar murni — kunci internal rooms.id tidak pernah ditampilkan.
+    // Sekaligus siklus penghuni (tanggal masuk + durasi kontrak) — dasar label
+    // periode sadar-siklus di kwitansi ("25 Des 2026 – 24 Jan 2027" sinkron
+    // dgn Tagihan Berikutnya), bukan sekadar kalender "1 Des – 31 Des 2026".
     const roomIds = [...new Set(invoices.map((i) => i.roomId))];
     const nomorById = new Map<string, string>();
+    const cycleByRoomId = new Map<string, { day: number; duration: string | null }>();
     if (roomIds.length > 0) {
       const roomRows = await db.room.findMany({
         where: { id: { in: roomIds } },
-        select: { id: true, nomor: true },
+        select: {
+          id: true,
+          nomor: true,
+          nextBillingDate: true,
+          contractDuration: true,
+          tenant: { select: { moveInAt: true } },
+        },
       });
-      for (const r of roomRows) nomorById.set(r.id, r.nomor);
+      for (const r of roomRows) {
+        nomorById.set(r.id, r.nomor);
+        const cycle = invoiceCycleOfRoom(r);
+        if (cycle) cycleByRoomId.set(r.id, cycle);
+      }
     }
     return NextResponse.json({
       success: true,
-      invoices: invoices.map((i) => toClientInvoice(i, nomorFallback(i.roomId, nomorById.get(i.roomId)))),
+      invoices: invoices.map((i) =>
+        toClientInvoice(
+          i,
+          nomorFallback(i.roomId, nomorById.get(i.roomId)),
+          cycleByRoomId.get(i.roomId) ?? null,
+        ),
+      ),
     });
   } catch (err) {
     // Kredensial database tidak terbaca / query gagal → JANGAN 500: dashboard
@@ -154,10 +174,17 @@ export async function POST(request: NextRequest) {
       include: { tenant: true },
       orderBy: { id: "asc" },
     });
-    // Nomor murni per kamar — dipakai id invoice (rapi) & label respons
+    // Nomor murni per kamar — dipakai id invoice (rapi) & label respons.
+    // Siklus penghuni ikut dikirim agar label periode kwitansi respons
+    // sadar-siklus masuk ("25 Des 2026 – 24 Jan 2027"), bukan kalender.
     const nomorByRoomId = new Map<string, string>(
       occupiedRooms.map((r) => [r.id, nomorFallback(r.id, r.nomor)]),
     );
+    const cycleByRoomId = new Map<string, { day: number; duration: string | null }>();
+    for (const r of occupiedRooms) {
+      const cycle = invoiceCycleOfRoom(r);
+      if (cycle) cycleByRoomId.set(r.id, cycle);
+    }
 
     // 2) Kamar yang sudah ditagih pada periode ini — anti duplikasi
     const existing = await db.invoice.findMany({
@@ -261,7 +288,13 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json(
       {
-        created: created.map((i) => toClientInvoice(i, nomorByRoomId.get(i.roomId) ?? i.roomId)),
+        created: created.map((i) =>
+          toClientInvoice(
+            i,
+            nomorByRoomId.get(i.roomId) ?? i.roomId,
+            cycleByRoomId.get(i.roomId) ?? null,
+          ),
+        ),
         scanned: occupiedRooms.length,
         skipped: occupiedRooms.length - pendingRooms.length,
       },
@@ -436,9 +469,21 @@ export async function PATCH(request: NextRequest) {
       });
       const nomorRow = await db.room.findUnique({
         where: { id: invoice.roomId },
-        select: { nomor: true },
+        select: {
+          nomor: true,
+          nextBillingDate: true,
+          contractDuration: true,
+          tenant: { select: { moveInAt: true } },
+        },
       });
-      return NextResponse.json({ invoice: toClientInvoice(invoice, nomorFallback(invoice.roomId, nomorRow?.nomor)) });
+      const cycleRow = nomorRow ? invoiceCycleOfRoom(nomorRow) : null;
+      return NextResponse.json({
+        invoice: toClientInvoice(
+          invoice,
+          nomorFallback(invoice.roomId, nomorRow?.nomor),
+          cycleRow,
+        ),
+      });
     }
 
     // ── Mode B: ubah status (lunas / verifikasi) ────────────────────────────
@@ -560,7 +605,11 @@ export async function PATCH(request: NextRequest) {
     }
 
     return NextResponse.json({
-      invoice: toClientInvoice(invoice, nomorFallback(room.id, room.nomor)),
+      invoice: toClientInvoice(
+        invoice,
+        nomorFallback(room.id, room.nomor),
+        invoiceCycleOfRoom(room),
+      ),
       room: toClientRoom(room),
       ...(newNextBilling ? { billingAdvanced: true } : {}),
       ...(contractExceeded ? { contractExceeded: true } : {}),

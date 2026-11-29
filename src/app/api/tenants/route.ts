@@ -18,7 +18,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { Prisma } from "@prisma/client";
 import { db } from "@/lib/prisma";
 import { ensureSeedForUser } from "@/lib/server/seed";
-import { toClientCashEntry, toClientInvoice, toClientRoom } from "@/lib/server/mappers";
+import { toClientCashEntry, toClientInvoice, toClientRoom, invoiceCycleOfRoom } from "@/lib/server/mappers";
 import { autoCashId, renewalCashId, renewalIncomeDescription, rentalIncomeDescription } from "@/lib/server/cash-sync";
 import { getAuthUser } from "@/lib/auth/server";
 import { getOwnedPropertyIds, unauthorized } from "@/lib/auth/ownership";
@@ -328,7 +328,13 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         room: toClientRoom(updatedRoom),
-        invoice: toClientInvoice(invoice, updatedRoom.nomor ?? updatedRoom.id),
+        invoice: toClientInvoice(
+          invoice,
+          updatedRoom.nomor ?? updatedRoom.id,
+          // Siklus masuk penghuni — kwitansi check-in tgl 2-31 memakai label
+          // periode sadar-siklus ("25 Okt 2026 – 24 Nov 2026").
+          invoiceCycleOfRoom(updatedRoom),
+        ),
         tenantId: tenant.id,
         ...(cashEntryJson ? { cashEntry: cashEntryJson } : {}),
       },
@@ -639,7 +645,15 @@ export async function PATCH(request: NextRequest) {
                     include: { lines: true },
                   });
                 })();
-            ensuredInvoiceJsons.push(toClientInvoice(invoice, nomor));
+            ensuredInvoiceJsons.push(
+              toClientInvoice(
+                invoice,
+                nomor,
+                // Siklus masuk penyewa — kwitansi perpanjangan memakai label
+                // periode sadar-siklus dgn ujung sinkron Tagihan Berikutnya.
+                invoiceCycleOfRoom(room),
+              ),
+            );
             ensuredAny = true;
             // Pemasukan per invoice — id deterministik KM-AUTO-INV-<invoiceId>
             // → retry/tandai-lunas ulang/self-heal tidak pernah mendobelkan.
