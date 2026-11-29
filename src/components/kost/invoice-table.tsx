@@ -35,6 +35,9 @@ interface InvoiceTableProps {
   onVerify: (inv: Invoice) => void;
   /** "Edit / Tambah Biaya" — modal rincian add-on sebelum tagihan dikirim */
   onEdit: (inv: Invoice) => void;
+  /** "Edit Kwitansi" — form lengkap kwitansi (keterangan/periode/nominal/
+   *  tanggal/biaya) — entri Buku Kas pasangan ikut tersinkron server */
+  onEditKwitansi: (inv: Invoice) => void;
   onCancel: (inv: Invoice) => void;
   onReceipt: (inv: Invoice) => void;
   emptyTitle: string;
@@ -90,6 +93,7 @@ interface MobileCardHandlers {
   onMarkPaid: (inv: Invoice) => void;
   onVerify: (inv: Invoice) => void;
   onEdit: (inv: Invoice) => void;
+  onEditKwitansi: (inv: Invoice) => void;
   onCancel: (inv: Invoice) => void;
   onReceipt: (inv: Invoice) => void;
 }
@@ -202,9 +206,9 @@ function MobileInvoiceCard({ invoice: inv, ...handlers }: { invoice: Invoice } &
                 </DropdownMenuItem>
               )}
               {paid && (
-                <DropdownMenuItem onClick={() => handlers.onEdit(inv)} className="text-[13px]">
+                <DropdownMenuItem onClick={() => handlers.onEditKwitansi(inv)} className="text-[13px]">
                   <Pencil />
-                  Edit Tagihan
+                  Edit Kwitansi
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem onClick={() => handlers.onReceipt(inv)} className="text-[13px]">
@@ -247,6 +251,7 @@ export function InvoiceTable({
   onMarkPaid,
   onVerify,
   onEdit,
+  onEditKwitansi,
   onCancel,
   onReceipt,
   emptyTitle,
@@ -429,9 +434,9 @@ export function InvoiceTable({
                             Edit / Tambah Biaya
                           </DropdownMenuItem>
                         ) : (
-                          <DropdownMenuItem onClick={() => onEdit(inv)} className="text-[13px]">
+                          <DropdownMenuItem onClick={() => onEditKwitansi(inv)} className="text-[13px]">
                             <Pencil />
-                            Edit Tagihan
+                            Edit Kwitansi
                           </DropdownMenuItem>
                         )}
                         <DropdownMenuItem onClick={() => onReceipt(inv)} className="text-[13px]">
@@ -478,6 +483,7 @@ export function InvoiceTable({
                 onMarkPaid={onMarkPaid}
                 onVerify={onVerify}
                 onEdit={onEdit}
+                onEditKwitansi={onEditKwitansi}
                 onCancel={onCancel}
                 onReceipt={onReceipt}
               />

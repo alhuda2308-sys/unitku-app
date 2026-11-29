@@ -13,13 +13,14 @@
 //   VERIFIKASI violet; belum bayar → pratinjau tagihan BELUM LUNAS.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import {
   BadgeCheck,
   CalendarClock,
   CircleAlert,
   Clock3,
+  Pencil,
   Printer,
 } from "lucide-react";
 import { toast } from "@/lib/toast";
@@ -43,6 +44,8 @@ import {
   type WaBillingContext,
 } from "@/lib/kost-invoices";
 import { WaIcon } from "./wa-icon";
+import { KwitansiEditModal } from "./kwitansi-edit-modal";
+import type { CashEntry } from "@/lib/kost-cashflow";
 
 /** SSR-safe "sudah di browser?" — pola sama dengan KasView (portal cetak) */
 const emptySubscribe = () => () => {};
@@ -200,7 +203,7 @@ function ReceiptPaper({ inv, propertyName, ownerName }: ReceiptProps) {
             >
               <span className="min-w-0 truncate">{l.label}</span>
               <span className="shrink-0 font-medium tabular-nums text-zinc-900">
-                {formatIDR(l.amount)}
+                {l.amount === 0 ? "—" : formatIDR(l.amount)}
               </span>
             </li>
           ))}
@@ -337,7 +340,7 @@ function ReceiptPrintDocument({ inv, propertyName, ownerName }: ReceiptProps) {
             <tr key={l.label} className="border-b border-zinc-300">
               <td className="py-1.5 pr-2">{l.label}</td>
               <td className="whitespace-nowrap py-1.5 text-right tabular-nums">
-                {formatIDR(l.amount)}
+                {l.amount === 0 ? "—" : formatIDR(l.amount)}
               </td>
             </tr>
           ))}
@@ -404,6 +407,9 @@ interface ReceiptPreviewModalProps {
   ownerName: string;
   /** Konteks pesan WA: rekening, link portal, QRIS */
   context: WaBillingContext | null;
+  /** EDIT KWITANSI — invoice terbaru hasil simpan (kwitansi & entri Buku Kas
+   *  pasangannya) — parent memperbarui state agar tabel/kas ikut sinkron. */
+  onSaved?: (invoice: Invoice, cash?: CashEntry) => void;
 }
 
 export function ReceiptPreviewModal({
@@ -413,16 +419,24 @@ export function ReceiptPreviewModal({
   propertyName,
   ownerName,
   context,
+  onSaved,
 }: ReceiptPreviewModalProps) {
   const mounted = useMounted();
-  if (!invoice) return null;
-  const paid = !isInvoiceUnpaid(invoice);
+  // ── EDIT KWITANSI ── hasil simpan langsung dipakai utk tampilan kwitansi.
+  // Override berbasis id invoice: ganti invoice → override otomatis tidak
+  // berlaku (tanpa useEffect). Hasil edit juga diteruskan ke parent (onSaved)
+  // agar state tabel/kas ikut sinkron.
+  const [override, setOverride] = useState<{ forId: string; inv: Invoice } | null>(null);
+  const [editing, setEditing] = useState(false);
+  const shownInvoice = override && override.forId === invoice?.id ? override.inv : invoice;
+  if (!shownInvoice) return null;
+  const paid = !isInvoiceUnpaid(shownInvoice);
 
   /** Teks WA kwitansi (lunas) / tagihan (belum bayar) — template resmi UnitKu */
   const waMessage = context
     ? paid
-      ? buildReceiptWaMessage(invoice, context)
-      : buildBillingWaMessage(invoice, context)
+      ? buildReceiptWaMessage(shownInvoice, context)
+      : buildBillingWaMessage(shownInvoice, context)
     : "";
 
   const handlePrint = () => {
@@ -442,30 +456,41 @@ export function ReceiptPreviewModal({
         >
           <DialogHeader className="border-b border-border p-4 pr-12">
             <DialogTitle className="text-[15px] font-bold tracking-tight text-zinc-900">
-              Pratinjau Kwitansi — Kamar {invoice.roomNomor ?? invoice.roomId}
+              Pratinjau Kwitansi — Kamar {shownInvoice.roomNomor ?? shownInvoice.roomId}
             </DialogTitle>
             <DialogDescription className="text-[12.5px] tabular-nums text-zinc-700">
-              {invoice.id} · Periode {invoice.periodLabel}
+              {shownInvoice.id} · Periode {shownInvoice.periodLabel}
             </DialogDescription>
           </DialogHeader>
 
           <div className="max-h-[62vh] overflow-y-auto bg-zinc-50 p-4">
             <ReceiptPaper
-              inv={invoice}
+              inv={shownInvoice}
               propertyName={propertyName}
               ownerName={ownerName}
             />
           </div>
 
           <DialogFooter className="gap-2 border-t border-border p-4 sm:items-center sm:justify-between">
-            <Button
-              variant="outline"
-              onClick={handlePrint}
-              className="h-9 border-zinc-200 bg-white text-[13px] font-medium text-zinc-700 shadow-none hover:bg-zinc-50"
-            >
-              <Printer className="size-3.5" strokeWidth={1.75} />
-              Cetak / Simpan PDF
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="outline"
+                onClick={handlePrint}
+                className="h-9 border-zinc-200 bg-white text-[13px] font-medium text-zinc-700 shadow-none hover:bg-zinc-50"
+              >
+                <Printer className="size-3.5" strokeWidth={1.75} />
+                Cetak / Simpan PDF
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => setEditing(true)}
+                className="h-9 border-zinc-200 bg-white text-[13px] font-medium text-zinc-700 shadow-none hover:bg-zinc-50"
+                aria-label="Edit kwitansi"
+              >
+                <Pencil className="size-3.5" strokeWidth={1.75} />
+                Edit Kwitansi
+              </Button>
+            </div>
             <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center">
               <DialogClose asChild>
                 <Button
@@ -476,7 +501,7 @@ export function ReceiptPreviewModal({
                 </Button>
               </DialogClose>
               <a
-                href={`${waLink(invoice.tenantPhone ?? "")}?text=${encodeURIComponent(waMessage)}`}
+                href={`${waLink(shownInvoice.tenantPhone ?? "")}?text=${encodeURIComponent(waMessage)}`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex h-9 items-center justify-center gap-2 rounded-md bg-emerald-600 px-4 text-[13px] font-semibold text-white transition-colors hover:bg-emerald-700"
@@ -489,11 +514,26 @@ export function ReceiptPreviewModal({
         </DialogContent>
       </Dialog>
 
+      {/* Form EDIT KWITANSI — simpan memperbarui kwitansi di atas + entri
+          Buku Kas pasangan (invoice lunas) secara langsung. */}
+      <KwitansiEditModal
+        invoice={editing ? shownInvoice : null}
+        open={editing}
+        onOpenChange={(o) => {
+          if (!o) setEditing(false);
+        }}
+        onSaved={(updated, cash) => {
+          setOverride({ forId: updated.id, inv: updated });
+          setEditing(false);
+          onSaved?.(updated, cash);
+        }}
+      />
+
       {/* Portal cetak — tersembunyi di layar, tampil hanya saat window.print() */}
       {mounted && open && (
         createPortal(
           <ReceiptPrintDocument
-            inv={invoice}
+            inv={shownInvoice}
             propertyName={propertyName}
             ownerName={ownerName}
           />,

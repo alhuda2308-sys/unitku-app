@@ -9,7 +9,7 @@
 
 import { dateToLabel, MONTH_NAMES, type Room as ClientRoom, type Tenant as ClientTenant } from "@/lib/kost-data";
 import { dateSortFromLabel } from "@/lib/kost-cashflow";
-import { cyclePeriodLabel } from "@/lib/kost-invoices";
+import { cyclePeriodLabel, multiMonthOfLabel } from "@/lib/kost-invoices";
 import type { Invoice as ClientInvoice, InvoiceStatus, InvoiceLine as ClientInvoiceLine } from "@/lib/kost-invoices";
 import type { CashEntry as ClientCashEntry } from "@/lib/kost-cashflow";
 import type { Ticket as ClientTicket, TicketContact } from "@/lib/ticket-data";
@@ -59,8 +59,12 @@ export function toClientInvoice(
 ): ClientInvoice {
   const dailyStay =
     invoice.nights != null && invoice.checkIn != null && invoice.checkOut != null;
+  // Kwitansi MULTI-BULAN ("Sewa Kamar (3 Bulan)") menyimpan label rentang
+  // siklus lengkap ("28 Nov 2026 – 27 Feb 2027") saat dibuat — jangan dihitung
+  // ulang dgn formula SATU siklus (yang akan menyusutkannya jadi 1 bulan).
+  const multiMonth = (invoice.lines ?? []).some((l) => multiMonthOfLabel(l.label) > 0);
   const periodLabel =
-    !dailyStay && cycle && cycle.day > 1
+    !dailyStay && !multiMonth && cycle && cycle.day > 1
       ? cyclePeriodLabel(invoice.periodKey, cycle.day, cycle.duration)
       : invoice.periodLabel;
   return {

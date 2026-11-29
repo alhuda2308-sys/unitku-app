@@ -36,7 +36,7 @@ import { MONTH_NAMES, wibDateLabel, wibMidnight } from "@/lib/kost-data";
 import { autoCashId, rentalIncomeDescription, syncMissingRenewInvoices } from "@/lib/server/cash-sync";
 import { advanceOneCycle } from "@/lib/room-status";
 import { dateSortFromLabel } from "@/lib/kost-cashflow";
-import { periodKeyOf, periodLabelFromKey, periodShortLabel } from "@/lib/kost-invoices";
+import { monthlySewaOfLine, periodKeyOf, periodLabelFromKey, periodShortLabel } from "@/lib/kost-invoices";
 
 export const dynamic = "force-dynamic";
 
@@ -126,9 +126,11 @@ export async function GET(request: NextRequest) {
 /** "2026-10" */
 const PERIOD_KEY_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
-/** Add-on yang ikut berulang ke tagihan baru (listrik dihitung ulang via meteran) */
+/** Add-on yang ikut berulang ke tagihan baru (listrik dihitung ulang via meteran).
+ *  Baris sewa multi-bulan ("Sewa Kamar (3 Bulan)") BUKAN add-on — jangan
+ *  terduplikasi ke draft tagihan bulanan berikutnya. */
 function isRecurringAddon(label: string): boolean {
-  return label !== "Sewa Kamar" && !label.startsWith("Listrik");
+  return !label.startsWith("Sewa Kamar") && !label.startsWith("Listrik");
 }
 
 export async function POST(request: NextRequest) {
@@ -193,11 +195,19 @@ export async function POST(request: NextRequest) {
     });
     const billedRooms = new Set(existing.map((i) => i.roomId));
     const existingIds = new Set(existing.map((i) => i.id));
+    // Akhir periode target — dasar guard "terbayar melewati periode ini"
+    const periodEnd = new Date(year, month, 0, 23, 59, 59);
     // Kamar kontrak Harian (Villa/Homestay) ditagih di muka saat check-in —
-    // bukan bagian dari siklus tagihan bulanan.
-    const pendingRooms = occupiedRooms.filter(
-      (r) => !billedRooms.has(r.id) && r.contractDuration !== "Harian",
-    );
+    // bukan bagian dari siklus tagihan bulanan. Kamar yang SUDAH TERBAYAR
+    // melewati akhir periode target (nextBillingDate maju — kwitansi
+    // multi-bulan 3/6/12 bulan atau perpanjangan multi-siklus) DILEWATI:
+    // menerbitkan draft utk bulan yang sudah dibayar = dobel tagihan.
+    const pendingRooms = occupiedRooms.filter((r) => {
+      if (billedRooms.has(r.id) || r.contractDuration === "Harian") return false;
+      const paidThrough = r.nextBillingDate ?? r.contractEnd ?? null;
+      if (paidThrough && paidThrough.getTime() > periodEnd.getTime()) return false;
+      return true;
+    });
 
     // 3) Riwayat invoice terakhir per kamar milik owner — sumber Sewa Pokok & add-on
     const history = await db.invoice.findMany({
@@ -221,9 +231,12 @@ export async function POST(request: NextRequest) {
       if (!tenant) continue;
 
       // Sewa pokok: nilai "Sewa Kamar" invoice terakhir (akurat utk kamar check-in
-      // yg price-nya sudah termasuk add-on), fallback harga kamar
+      // yg price-nya sudah termasuk add-on), fallback harga kamar. Baris sewa
+      // MULTI-BULAN dibagi durasinya — draft bulanan memakai tarif per bulan.
       const prev = latestByRoom.get(room.id);
-      const prevSewa = prev?.lines.find((l) => l.label === "Sewa Kamar")?.amount;
+      const prevSewa = monthlySewaOfLine(
+        prev?.lines.find((l) => l.label.startsWith("Sewa Kamar")),
+      );
       const sewaPokok = prevSewa ?? room.price;
       const recurringAddons = (prev?.lines ?? [])
         .filter((l) => isRecurringAddon(l.label))
@@ -387,9 +400,12 @@ export async function PATCH(request: NextRequest) {
               ? room.tenant.moveInAt.getDate()
               : now.getDate();
             const dueDate = new Date(year, month - 1, Math.min(Math.max(1, moveInDay), lastDay));
-            // Rincian mengikuti tagihan terakhir kamar (Sewa Pokok + add-on berulang)
+            // Rincian mengikuti tagihan terakhir kamar (Sewa Pokok + add-on berulang).
+            // Baris sewa multi-bulan dibagi durasinya (tarif per bulan).
             const prev = room.invoices[0];
-            const prevSewa = prev?.lines.find((l) => l.label === "Sewa Kamar")?.amount;
+            const prevSewa = monthlySewaOfLine(
+              prev?.lines.find((l) => l.label.startsWith("Sewa Kamar")),
+            );
             const sewaPokok = prevSewa ?? room.price;
             const lines = [
               { label: "Sewa Kamar", amount: sewaPokok },
@@ -454,7 +470,7 @@ export async function PATCH(request: NextRequest) {
         }
         parsed.push({ label, amount: Math.round(amount) });
       }
-      if (!parsed.some((l) => l.label === "Sewa Kamar")) {
+      if (!parsed.some((l) => l.label === "Sewa Kamar" || l.label.startsWith("Sewa Kamar ("))) {
         return NextResponse.json(
           { error: "Rincian wajib memuat baris \"Sewa Kamar\"." },
           { status: 400 },

@@ -40,9 +40,11 @@ import {
 import { SegmentedTabs, type SegmentedTabItem } from "./segmented-tabs";
 import { InvoiceTable } from "./invoice-table";
 import { InvoiceEditModal } from "./invoice-edit-modal";
+import { KwitansiEditModal } from "./kwitansi-edit-modal";
 import { ReceiptPreviewModal } from "./receipt-preview-modal";
 import { WaReminderModal } from "./wa-reminder-modal";
 import { MetricCard } from "./metric-card";
+import type { CashEntry } from "@/lib/kost-cashflow";
 
 type StatusTab = InvoiceStatus | "all";
 
@@ -73,6 +75,9 @@ interface TagihanViewProps {
   /** Kirim kwitansi lunas via WA (page handler) */
   onReceiptWa: (inv: Invoice) => void;
   onCancelInvoice: (inv: Invoice) => void;
+  /** EDIT KWITANSI tersimpan — invoice (dan entri kas pasangannya) diperbarui
+   *  server; page memperbarui state global agar tabel/kas/kwitansi sinkron. */
+  onInvoiceUpdated?: (inv: Invoice, cash?: CashEntry) => void;
 }
 
 export function TagihanView({
@@ -90,6 +95,7 @@ export function TagihanView({
   onTagihWa,
   onReceiptWa,
   onCancelInvoice,
+  onInvoiceUpdated,
 }: TagihanViewProps) {
   // Periode dinamis — default bulan & tahun berjalan (new Date()).
   // Opsi bulan = jendela standar (1 depan + 3 belakang) + SEMUA bulan yang
@@ -123,6 +129,7 @@ export function TagihanView({
   const [waInvoice, setWaInvoice] = useState<Invoice | null>(null);
   const [editInvoice, setEditInvoice] = useState<Invoice | null>(null);
   const [receiptInvoice, setReceiptInvoice] = useState<Invoice | null>(null);
+  const [editKwitansiInvoice, setEditKwitansiInvoice] = useState<Invoice | null>(null);
   const [savingLines, setSavingLines] = useState(false);
   const [waExtra, setWaExtra] = useState(0);
   const waCount = (invoices.length > 0 ? 18 : 0) + waExtra;
@@ -523,6 +530,7 @@ export function TagihanView({
         onMarkPaid={onMarkPaid}
         onVerify={handleVerify}
         onEdit={(inv) => setEditInvoice(inv)}
+        onEditKwitansi={(inv) => setEditKwitansiInvoice(inv)}
         onCancel={handleCancel}
         onReceipt={(inv) => setReceiptInvoice(inv)}
         emptyTitle={isCurrentMonth ? "Tidak ada invoice yang cocok" : `Tidak ada tagihan untuk ${monthLabel}`}
@@ -550,6 +558,22 @@ export function TagihanView({
         saving={savingLines}
       />
 
+      {/* Modal Edit Kwitansi (keterangan/periode/nominal/tanggal/biaya) —
+          simpan → PATCH /api/invoices/[id]; entri kas pasangan ikut sinkron. */}
+      <KwitansiEditModal
+        invoice={editKwitansiInvoice}
+        open={editKwitansiInvoice !== null}
+        onOpenChange={(o) => {
+          if (!o) setEditKwitansiInvoice(null);
+        }}
+        onSaved={(updated, cash) => {
+          setEditKwitansiInvoice(null);
+          // State tabel ikut segar bila parent memasang handler
+          setReceiptInvoice((cur) => (cur?.id === updated.id ? updated : cur));
+          onInvoiceUpdated?.(updated, cash);
+        }}
+      />
+
       {/* Modal pratinjau kwitansi digital (menu titik tiga "Lihat Kwitansi") */}
       <ReceiptPreviewModal
         invoice={receiptInvoice}
@@ -560,6 +584,10 @@ export function TagihanView({
         propertyName={propertyName}
         ownerName={ownerName}
         context={receiptInvoice ? waContextFor(receiptInvoice) : null}
+        onSaved={(updated, cash) => {
+          setReceiptInvoice(updated);
+          onInvoiceUpdated?.(updated, cash);
+        }}
       />
 
       {/* WA preview modal (pratinjau & salin pesan) */}

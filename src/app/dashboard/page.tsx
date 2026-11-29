@@ -98,6 +98,12 @@ import {
   periodKeyOf,
   cyclePeriodLabel,
   periodShortLabel,
+  periodSpanShortLabel,
+  monthsPerCycle,
+  rangePeriodLabel,
+  sewaLineLabel,
+  multiMonthOfLabel,
+  shiftMonthKey,
   type Invoice,
   type InvoiceLine,
   type WaBillingContext,
@@ -1638,6 +1644,16 @@ export default function IndoKostPage() {
       );
   };
 
+  /** EDIT KWITANSI tersimpan (modal pratinjau & halaman Tagihan) — perbarui
+   *  state invoice DAN entri Buku Kas pasangannya (bila server menyinkronkan)
+   *  agar kwitansi, tabel tagihan & Buku Kas 100% sama tanpa reload. */
+  const handleKwitansiUpdated = (inv: Invoice, cash?: CashEntry) => {
+    updateInvoices((prev) => prev.map((i) => (i.id === inv.id ? inv : i)));
+    if (cash) {
+      updateCashEntries((prev) => prev.map((e) => (e.id === cash.id ? cash : e)));
+    }
+  };
+
   /** Konteks pesan WA: nama properti + rekening cloud + link portal penyewa.
    *  qrisAvailable = QRIS statis terunggah → pesan menyebut opsi QRIS. */
   const waBillingContext = (inv: Invoice): WaBillingContext => {
@@ -1815,7 +1831,13 @@ export default function IndoKostPage() {
       const lastDay = new Date(moveIn.getFullYear(), moveIn.getMonth() + 1, 0).getDate();
       const periodKey = `${moveIn.getFullYear()}-${String(moveIn.getMonth() + 1).padStart(2, "0")}`;
       const phoneDisplay = `+62 ${formatPhone(p.phone.replace(/\D/g, ""))}`;
-      const invoiceTotal = isHarian ? Math.round(p.totalTagihan ?? 0) : Math.round(p.totalPerBulan);
+      // ── Sewa MULTI-BULAN (cermin server): total = tarif × jumlah bulan + add-on
+      const siklusMonths = monthsPerCycle(p.siklus);
+      const sewaTotalDemo = Math.round(p.hargaSewa) * siklusMonths;
+      const addonTotalDemo = p.addons.reduce((a, x) => a + (DEMO_ADDON_PRICE[x] ?? 0), 0);
+      const invoiceTotal = isHarian
+        ? Math.round(p.totalTagihan ?? 0)
+        : sewaTotalDemo + addonTotalDemo;
 
       const updatedRoom: Room = {
         ...room,
@@ -1858,13 +1880,16 @@ export default function IndoKostPage() {
         roomType: room.type,
         periodLabel: isHarian
           ? `${moveInLabel} – ${checkOutLabel} (${nights} Malam)`
-          : `1 ${monthName} – ${lastDay} ${monthName} ${moveIn.getFullYear()}`,
+          : siklusMonths > 1
+            ? // Rentang siklus penuh (cermin server rangePeriodLabel)
+              rangePeriodLabel(moveIn, siklusMonths)
+            : `1 ${monthName} – ${lastDay} ${monthName} ${moveIn.getFullYear()}`,
         periodKey,
         dueDate: moveInLabel,
         lines: isHarian
           ? [{ label: "Sewa Harian", amount: Math.round(p.hargaSewa) }]
           : [
-              { label: "Sewa Kamar", amount: Math.round(p.hargaSewa) },
+              { label: sewaLineLabel(siklusMonths), amount: sewaTotalDemo },
               ...p.addons.map((a) => ({ label: a, amount: DEMO_ADDON_PRICE[a] ?? 0 })),
             ],
         total: invoiceTotal,
@@ -1896,7 +1921,9 @@ export default function IndoKostPage() {
         type: "masuk",
         category: "Sewa Kamar",
         description: `Pembayaran sewa Kamar ${roomLabel} - ${p.nama}${
-          isHarian ? ` · ${nights} malam` : ` (Sewa ${periodShortLabel(periodKey)})`
+          isHarian
+            ? ` · ${nights} malam`
+            : ` (Sewa ${periodSpanShortLabel(periodKey, siklusMonths)})`
         }`,
         amount: invoiceTotal,
       };
@@ -2155,70 +2182,93 @@ export default function IndoKostPage() {
             ...prev,
           ]);
         } else {
-          // Invoice lunas per periode siklus (cermin server: @@unique
-          // roomId+periodKey — tagihan periode sama diganti lunas hari ini)
+          // ── KWITANSI KONSOLIDASI MULTI-BULAN (cermin server PATCH
+          // /api/tenants): semua siklus yang dibayar direkam sebagai SATU
+          // invoice lunas — total = tarif × jumlah bulan, rincian "Sewa
+          // Kamar (N Bulan)", satu entri kas dengan nominal penuh.
           const price = Math.max(0, Math.round(room.price));
           const nomor = roomNomor(room);
-          const newInvoices: Invoice[] = [];
+          const monthsPer = monthsPerCycle(room.contract?.duration);
           const seen = new Set<string>();
+          const coveredKeys: string[] = [];
           for (const due of renewCycleDues) {
-            const periodKey = periodKeyOf(due);
-            if (seen.has(periodKey)) continue;
-            seen.add(periodKey);
-            newInvoices.push({
-              id: `#INV-${periodKey.replace("-", "")}-${room.id}`,
+            const pk = periodKeyOf(due);
+            if (!seen.has(pk)) {
+              seen.add(pk);
+              coveredKeys.push(pk);
+            }
+          }
+          // Periode yang sudah lunas/verifikasi tidak boleh diganti (anti-dobel)
+          const snapshotInvoices = getDashboardSnapshot().invoices;
+          const billableKeys = coveredKeys.filter((pk) => {
+            const existing = snapshotInvoices.find(
+              (i) => i.roomId === room.id && i.periodKey === pk,
+            );
+            return (
+              !existing ||
+              (existing.status !== "lunas" && existing.status !== "verifikasi")
+            );
+          });
+          if (billableKeys.length > 0) {
+            const totalMonths = Math.max(1, renewCycles * monthsPer);
+            const firstDue = renewCycleDues.find(
+              (d) => periodKeyOf(d) === billableKeys[0],
+            ) ?? renewCycleDues[0];
+            const sewaTotal = price * totalMonths;
+            const consolidated: Invoice = {
+              id: `#INV-${billableKeys[0].replace("-", "")}-${room.id}`,
               roomId: room.id,
               roomNomor: nomor,
               tenantName: room.tenant?.name ?? null,
               tenantPhone: room.tenant?.phone ?? null,
               roomType: room.type,
-              // Label sadar-siklus masuk (paritas mapper server): ujung periode
-              // sinkron "Tagihan Berikutnya" kontrak (25 Okt masuk → siklus Des
-              // 2026 = "25 Des 2026 – 24 Jan 2027").
-              periodLabel: cyclePeriodLabel(
-                periodKey,
-                cycleDayOfRoom(room),
-                room.contract?.duration,
-              ),
-              periodKey,
-              dueDate: dateToLabel(due),
-              lines: [{ label: "Sewa Kamar", amount: price }],
-              total: price,
+              // Rentang siklus pertama s.d. terakhir — sinkron "Tagihan
+              // Berikutnya − 1 hari" (paritas mapper server)
+              periodLabel: rangePeriodLabel(firstDue, totalMonths),
+              periodKey: billableKeys[0],
+              dueDate: dateToLabel(firstDue),
+              lines: [{ label: sewaLineLabel(totalMonths), amount: sewaTotal }],
+              total: sewaTotal,
               status: "lunas",
               paidAt: todayLabel,
               // Sortable "Kwitansi Terakhir" (paritas server — paidAt DESC)
               paidAtSort: dateSortFromLabel(todayLabel),
               createdAtISO: new Date().toISOString(),
-            });
+            };
+            const consolidatedCashId = `KM-AUTO-${consolidated.id.replace(/[^A-Za-z0-9-]/g, "")}`;
+            updateInvoices((prev) => [
+              consolidated,
+              // Draft tagihan periode tercakup yang belum lunas dihapus —
+              // kwitansi konsolidasi menggantikannya (anti dobel tagihan).
+              ...prev.filter(
+                (i) =>
+                  i.id !== consolidated.id &&
+                  !(
+                    i.roomId === room.id &&
+                    billableKeys.includes(i.periodKey) &&
+                    i.status !== "lunas" &&
+                    i.status !== "verifikasi"
+                  ),
+              ),
+            ]);
+            // Kwitansi Lunas konsolidasi langsung tampil — cetak / kirim WA
+            setRenewReceipt(consolidated);
+            // Pemasukan SEKALI (satu pembayaran) — id = autoCashId(invoice.id)
+            updateCashEntries((prev) => [
+              {
+                id: consolidatedCashId,
+                dateLabel: todayLabel,
+                dateSort: dateSortFromLabel(todayLabel),
+                type: "masuk" as const,
+                category: "Sewa Kamar",
+                description: `Perpanjangan sewa Kamar ${nomor} - ${
+                  room.tenant?.name ?? "Penyewa"
+                } (Periode ${periodSpanShortLabel(billableKeys[0], totalMonths)})`,
+                amount: consolidated.total,
+              },
+              ...prev.filter((e) => e.id !== consolidatedCashId),
+            ]);
           }
-          updateInvoices((prev) => [
-            ...newInvoices,
-            ...prev.filter(
-              (i) =>
-                !newInvoices.some(
-                  (n) => n.id === i.id || (i.roomId === room.id && n.periodKey === i.periodKey),
-                ),
-            ),
-          ]);
-          // Kwitansi Lunas periode pertama langsung tampil — cetak / kirim WA
-          // tanpa pindah halaman (cermin perilaku akun riil).
-          if (newInvoices.length > 0) setRenewReceipt(newInvoices[0]);
-          // Pemasukan per invoice — tanggal hari ini, periode di deskripsi;
-          // id = autoCashId(invoice.id) persis server (cermin idempoten)
-          updateCashEntries((prev) => [
-            ...newInvoices.map((inv) => ({
-              id: `KM-AUTO-${inv.id.replace(/[^A-Za-z0-9-]/g, "")}`,
-              dateLabel: todayLabel,
-              dateSort: dateSortFromLabel(todayLabel),
-              type: "masuk" as const,
-              category: "Sewa Kamar",
-              description: `Pembayaran sewa Kamar ${nomor} - ${
-                room.tenant?.name ?? "Penyewa"
-              } (Sewa ${periodShortLabel(inv.periodKey)})`,
-              amount: inv.total,
-            })),
-            ...prev,
-          ]);
         }
       }
       toast.success(`Kontrak Kamar ${roomNomor(room)} diperpanjang ${durationLabel}`, {
@@ -2236,15 +2286,32 @@ export default function IndoKostPage() {
       .renewTenant(room.id, newEndDate, { recordIncome: true })
       .then(({ room: updated, cashEntry, cashEntries, invoices }) => {
         updateRooms((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
-        // Invoice lunas per periode siklus baru → kwitansi langsung tampil di
-        // Tagihan & Invoice tanpa reload (ganti tagihan room+periode sama).
+        // Invoice lunas hasil perpanjangan (konsolidasi multi-bulan atau per
+        // siklus) → kwitansi langsung tampil di Tagihan & Invoice tanpa reload.
         if (invoices && invoices.length > 0) {
+          // Kwitansi KONSOLIDASI multi-bulan ("Sewa Kamar (3 Bulan)") menggantikan
+          // seluruh draft bulan tercakupnya — buang draft belum-lunas kamar ini
+          // pada bulan-bulan rentangnya agar tidak jadi tagihan hantu di layar.
+          const consolidated = invoices[0];
+          const nBulan = multiMonthOfLabel(consolidated.lines[0]?.label ?? "");
+          const coveredKeys: string[] = [];
+          if (nBulan > 1) {
+            for (let k = 0; k < nBulan; k++) {
+              coveredKeys.push(shiftMonthKey(consolidated.periodKey, k));
+            }
+          }
           updateInvoices((prev) => [
             ...invoices,
             ...prev.filter(
               (i) =>
                 !invoices.some(
                   (n) => n.id === i.id || (i.roomId === updated.id && n.periodKey === i.periodKey),
+                ) &&
+                !(
+                  i.roomId === updated.id &&
+                  coveredKeys.includes(i.periodKey) &&
+                  i.status !== "lunas" &&
+                  i.status !== "verifikasi"
                 ),
             ),
           ]);
@@ -3723,6 +3790,7 @@ export default function IndoKostPage() {
                 onTagihWa={handleTagihWa}
                 onReceiptWa={handleReceiptWa}
                 onCancelInvoice={handleInvoiceCancel}
+                onInvoiceUpdated={handleKwitansiUpdated}
               />
               )
             ) : view === "komplain" ? (
@@ -4122,6 +4190,11 @@ export default function IndoKostPage() {
         propertyName={property}
         ownerName={settings.owner.nama}
         context={renewReceipt ? waBillingContext(renewReceipt) : null}
+        // EDIT KWITANSI dari pratinjau — kwitansi, tabel & Buku Kas ikut segar
+        onSaved={(inv, cash) => {
+          setRenewReceipt(inv);
+          handleKwitansiUpdated(inv, cash);
+        }}
       />
 
       {/* Kebab delete confirmation */}

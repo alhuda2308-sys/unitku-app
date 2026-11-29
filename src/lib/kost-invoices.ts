@@ -10,7 +10,7 @@
 //   Pengingat WA terkirim: 18
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { MONTH_NAMES } from "./kost-data";
+import { MONTH_NAMES, addMonths } from "./kost-data";
 import { BRAND_WA_FOOTER } from "./brand";
 import { advanceOneCycle } from "./room-status";
 
@@ -99,8 +99,6 @@ export function periodLabelFromKey(key: string): string {
   return `1 ${MONTH_NAMES[m - 1]} – ${lastDay} ${MONTH_NAMES[m - 1]} ${y}`;
 }
 
-const CYCLE_DAY_MS = 86_400_000;
-
 /**
  * ── Label periode sewa SADAR-SIKLUS PENGHUNI (sinkron tanggal masuk) ────────
  * Label kalender ("1 Des – 31 Des 2026") tidak cocok utk penghuni yang masuk
@@ -157,6 +155,73 @@ export function periodShortLabel(key: string): string {
   const [y, m] = key.split("-").map(Number);
   if (!y || !m) return key;
   return `${MONTH_NAMES[m - 1]} ${y}`;
+}
+
+// ── Sewa MULTI-BULAN (3 / 6 / 12 bulan dibayar lunas sekaligus) ────────────
+// Satu kwitansi utk satu pembayaran: nominal = tarif kamar × jumlah bulan,
+// rincian berlabel "Sewa Kamar (N Bulan)", periode = rentang siklus.
+
+const CYCLE_DAY_MS = 86_400_000;
+
+/** Jumlah bulan kalender per SATU siklus kontrak — Bulanan 1, Per 3 Bulan 3,
+ *  Tahunan 12. Harian/Mingguan bukan siklus bulanan (ditangani jalur lain). */
+export function monthsPerCycle(duration?: string | null): number {
+  if (duration === "Per 3 Bulan") return 3;
+  if (duration === "Tahunan") return 12;
+  return 1;
+}
+
+/** Label rincian sewa utk durasi N bulan — "Sewa Kamar" / "Sewa Kamar (3 Bulan)" */
+export function sewaLineLabel(months: number): string {
+  return months > 1 ? `Sewa Kamar (${months} Bulan)` : "Sewa Kamar";
+}
+
+/** Deteksi label baris sewa multi-bulan → jumlah bulannya (0 = bukan multi-bulan) */
+export function multiMonthOfLabel(label: string): number {
+  const m = /^Sewa Kamar \((\d+)\s*Bulan\)/.exec(label);
+  return m ? Math.max(1, Number(m[1])) : 0;
+}
+
+/** Tarif sewa BULANAN dari satu baris invoice — baris multi-bulan dibagi
+ *  durasinya ("Sewa Kamar (3 Bulan)" Rp5.100.000 → Rp1.700.000/bulan). Dipakai
+ *  generator tagihan bulanan agar draft periode berikutnya memakai tarif
+ *  bulanan, bukan total pembayaran multi-bulan. */
+export function monthlySewaOfLine(line: { label: string; amount: number } | undefined): number | null {
+  if (!line) return null;
+  const n = multiMonthOfLabel(line.label);
+  return n > 1 ? Math.round(line.amount / n) : line.amount;
+}
+
+/** monthKey "yyyy-mm" digeser +n bulan (aman lintas tahun) */
+export function shiftMonthKey(key: string, months: number): string {
+  const [y, m] = key.split("-").map(Number);
+  if (!y || !m) return key;
+  const total = y * 12 + (m - 1) + months;
+  return `${Math.floor(total / 12)}-${String((total % 12) + 1).padStart(2, "0")}`;
+}
+
+/** Rentang pendek utk deskripsi kas & badge periode — "Nov 2026 – Jan 2027"
+ *  (N bulan dari startKey). N ≤ 1 → "Nov 2026". Format kanonik yang terbaca
+ *  periodMonthsFromDescription (cash-dedup.ts) utk atribusi & anti-dobel. */
+export function periodSpanShortLabel(startKey: string, months: number): string {
+  if (months <= 1) return periodShortLabel(startKey);
+  return `${periodShortLabel(startKey)} – ${periodShortLabel(shiftMonthKey(startKey, months - 1))}`;
+}
+
+/** Label periode sewa RENTANG multi-bulan dari tanggal mulai —
+ *  "28 Nov 2026 – 27 Feb 2027" (akhir = sehari sebelum mulai + N bulan,
+ *  clamp ujung bulan konsisten dgn addMonths/advanceOneCycle). Sinkron dgn
+ *  "Tagihan Berikutnya − 1 hari" kartu kontrak. */
+export function rangePeriodLabel(start: Date, months: number): string {
+  const end = new Date(addMonths(start, Math.max(1, months)).getTime() - CYCLE_DAY_MS);
+  if (end.getTime() <= start.getTime()) return periodLabelFromKey(periodKeyOf(start));
+  const sameMonth =
+    start.getMonth() === end.getMonth() && start.getFullYear() === end.getFullYear();
+  if (sameMonth) {
+    const month = MONTH_NAMES[start.getMonth()];
+    return `${start.getDate()} ${month} – ${end.getDate()} ${month} ${end.getFullYear()}`;
+  }
+  return `${start.getDate()} ${MONTH_NAMES[start.getMonth()]} ${start.getFullYear()} – ${end.getDate()} ${MONTH_NAMES[end.getMonth()]} ${end.getFullYear()}`;
 }
 
 /** Opsi periode dropdown: bulan berjalan ± (berikutnya & 3 lalu) — dinamis */
@@ -352,8 +417,10 @@ export function buildBillingWaMessage(inv: Invoice, ctx: WaBillingContext): stri
     ].join("\n");
   }
 
-  const sewa = inv.lines.find((l) => l.label === "Sewa Kamar")?.amount ?? inv.total;
-  const addons = inv.lines.filter((l) => l.label !== "Sewa Kamar");
+  // Baris sewa multi-bulan ("Sewa Kamar (3 Bulan)") ikut dikenali — nominalnya
+  // adalah TOTAL pembayaran (tarif × N bulan), bukan tarif satu bulan.
+  const sewa = inv.lines.find((l) => l.label.startsWith("Sewa Kamar"))?.amount ?? inv.total;
+  const addons = inv.lines.filter((l) => !l.label.startsWith("Sewa Kamar"));
   const addonLines = addons.map((l) => `- ${l.label}: Rp ${waAmount(l.amount)}`).join("\n");
   return [
     `Halo Kak ${nama}, salam dari manajemen ${ctx.propertyName}. 🙏`,

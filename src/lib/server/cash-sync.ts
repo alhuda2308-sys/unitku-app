@@ -47,7 +47,7 @@ import {
 } from "@/lib/cash-dedup";
 import { dateSortFromLabel } from "@/lib/kost-cashflow";
 import { dateToLabel, wibDateLabel, wibDateParts, wibMidnight } from "@/lib/kost-data";
-import { periodLabelFromKey, periodShortLabel } from "@/lib/kost-invoices";
+import { periodLabelFromKey, periodShortLabel, periodSpanShortLabel, rangePeriodLabel, sewaLineLabel } from "@/lib/kost-invoices";
 import { advanceOneCycle, stepBackOneCycle } from "@/lib/room-status";
 
 /** ID deterministik & idempoten utk entri kas otomatis dari invoice —
@@ -71,13 +71,19 @@ export function renewalCashId(roomId: string, newEnd: Date): string {
 
 /** Deskripsi kanonik pemasukan PERPANJANGAN sewa — format konsisten lintas
  *  jalur (server PATCH /api/tenants & cermin demo):
- *  "Perpanjangan sewa Kamar 02 - Budi Santoso (Periode Nov 2026)" */
+ *  "Perpanjangan sewa Kamar 02 - Budi Santoso (Periode Nov 2026)"
+ *  Multi-bulan → "… (Periode Nov 2026 – Jan 2027)" — rentang N bulan dari
+ *  periodKey awal (terbaca periodMonthsFromDescription utk atribusi PASS 2,
+ *  dedup & badge "Periode …" Buku Kas). */
 export function renewalIncomeDescription(
   nomor: string,
   tenantName: string | null | undefined,
   periodKey?: string | null,
+  months = 1,
 ): string {
-  const period = periodKey ? ` (Periode ${periodShortLabel(periodKey)})` : "";
+  const period = periodKey
+    ? ` (Periode ${periodSpanShortLabel(periodKey, months)})`
+    : "";
   return `Perpanjangan sewa Kamar ${nomor} - ${tenantName?.trim() || "Penyewa"}${period}`;
 }
 
@@ -153,13 +159,17 @@ export function roomCycleSyncCashId(roomId: string, due: Date): string {
 }
 
 /** Deskripsi kanonik pemasukan sewa — format konsisten lintas jalur:
- *  "Pembayaran sewa Kamar 101 - Budi Santoso (Sewa Nov 2026)" */
+ *  "Pembayaran sewa Kamar 101 - Budi Santoso (Sewa Nov 2026)"
+ *  Multi-bulan (check-in Per 3 Bulan/Tahunan) → "… (Sewa Nov 2026 – Jan 2027)". */
 export function rentalIncomeDescription(
   nomor: string,
   tenantName: string | null | undefined,
   periodKey?: string | null,
+  months = 1,
 ): string {
-  const period = periodKey ? ` (Sewa ${periodShortLabel(periodKey)})` : "";
+  const period = periodKey
+    ? ` (Sewa ${periodSpanShortLabel(periodKey, months)})`
+    : "";
   return `Pembayaran sewa Kamar ${nomor} - ${tenantName?.trim() || "Penyewa"}${period}`;
 }
 
@@ -858,6 +868,11 @@ export async function syncMissingRenewInvoices(
     const claim = (entryId: string, n: number) =>
       claimedByEntry.set(entryId, (claimedByEntry.get(entryId) ?? 0) + n);
 
+    // Bulan yang sudah TERCAKUP kwitansi konsolidasi multi-bulan per kamar —
+    // diterbitkan run ini (Metode A) → Metode A lain & Metode B tidak boleh
+    // menerbitkan kwitansi tambahan utk bulan-bulan tsb (anti-dobel kwitansi).
+    const multiCoveredByRoom = new Map<string, Set<string>>();
+
     let created = 0;
     let markedPaid = 0;
     const usedIds = new Set<string>(); // anti-tabrakan id antar periode/kamar run ini
@@ -865,14 +880,29 @@ export async function syncMissingRenewInvoices(
     /** Terbitkan/lunasi SATU kwitansi (room, periodKey) — idempoten. forceId
      *  dipakai utk kebangkitan invoice yatim (KM-AUTO-INV-… tanpa pasangan):
      *  id invoice ASLI dipulihkan agar autoCashId(entri) ↔ invoice cocok
-     *  persis dan PASS 1 tidak pernah membuat entri kas kedua. */
+     *  persis dan PASS 1 tidak pernah membuat entri kas kedua.
+     *
+     *  MULTI-BULAN (opts.months.length > 1): SATU kwitansi mencakup semua
+     *  bulan rentang — nominal = opts.total (pembayaran penuh entri kas,
+     *  default tarif × jumlah bulan), rincian "Sewa Kamar (N Bulan)", label
+     *  periode = rentang siklus ("28 Nov 2026 – 27 Feb 2027"). periodKey =
+     *  bulan PERTAMA (@@unique roomId+periodKey tetap terpenuhi). */
     const ensureLunasInvoice = async (
       room: (typeof rooms)[number],
       periodKey: string,
       paidAt: Date,
-      opts?: { forceId?: string; tenantName?: string | null; tenantPhone?: string | null },
+      opts?: {
+        forceId?: string;
+        tenantName?: string | null;
+        tenantPhone?: string | null;
+        months?: string[];
+        total?: number;
+      },
     ): Promise<boolean> => {
-      const indexKey = `${room.id}|${periodKey}`;
+      const months = opts?.months && opts.months.length > 0 ? opts.months : [periodKey];
+      const isMulti = months.length > 1;
+      const headKey = months[0];
+      const indexKey = `${room.id}|${headKey}`;
       const existing = invoiceIndex.get(indexKey);
       if (existing?.status === "lunas") return false; // kwitansi sudah ada — idempoten
       // GUARD ANTI-KWITANSI-HANTU BERULANG (laporan pemilik): bila total
@@ -884,29 +914,68 @@ export async function syncMissingRenewInvoices(
         return false;
       }
       try {
+        // ── Data kwitansi multi-bulan (dihitung sekali, dipakai dua jalur) ──
+        const [headY, headM] = headKey.split("-").map(Number);
+        if (!headY || !headM) return false;
+        const multiTotal = Math.max(
+          0,
+          Math.round(opts?.total ?? room.price * months.length),
+        );
+        const multiLabel = sewaLineLabel(months.length);
+        // Awal siklus: hari billing kamar (nextBillingDate — hari tempo siklus
+        // berulang), fallback hari transaksi kas. Akhir = mulai + N bulan − 1
+        // hari → sinkron dgn "Tagihan Berikutnya − 1 hari" kartu kontrak.
+        const multiStart = isMulti
+          ? new Date(
+              headY,
+              headM - 1,
+              Math.min(
+                Math.max(1, room.nextBillingDate?.getDate() ?? paidAt.getDate() ?? 1),
+                new Date(headY, headM, 0).getDate(),
+              ),
+            )
+          : null;
+        const multiPeriodLabel = isMulti
+          ? rangePeriodLabel(multiStart!, months.length)
+          : periodLabelFromKey(headKey);
         if (existing) {
           // Tagihan periode itu sudah ada (draft/belum bayar/menunggak) —
-          // langsung dilunasi; rincian add-on yang sudah ada dipertahankan.
+          // langsung dilunasi. Multi-bulan: rincian diganti SATU baris sewa
+          // berlabel "Sewa Kamar (N Bulan)" dgn nominal penuh (add-on draft
+          // dibuang agar total kwitansi = pembayaran kas — tanpa selisih).
           await db.invoice.update({
             where: { id: existing.id },
-            data: { status: "lunas", paidAt, dayOffset: null },
+            data: {
+              status: "lunas",
+              paidAt,
+              dayOffset: null,
+              ...(isMulti
+                ? { periodLabel: multiPeriodLabel, total: multiTotal }
+                : {}),
+              ...(isMulti
+                ? {
+                    lines: {
+                      deleteMany: {},
+                      create: [{ label: multiLabel, amount: multiTotal }],
+                    },
+                  }
+                : {}),
+            },
           });
           invoiceIndex.set(indexKey, {
             id: existing.id,
             status: "lunas",
-            total: existing.total,
+            total: isMulti ? multiTotal : existing.total,
           });
           markedPaid += 1;
           lunasTotalByRoom.set(
             room.id,
-            (lunasTotalByRoom.get(room.id) ?? 0) + (existing.total ?? 0),
+            (lunasTotalByRoom.get(room.id) ?? 0) + (isMulti ? multiTotal : existing.total ?? 0),
           );
         } else {
-          const [yy, mm] = periodKey.split("-").map(Number);
-          if (!yy || !mm) return false;
           // Id beres: "#INV-202612-02-10" persis bila bebas; kalau sudah
           // dipakai → suffix angka -2, -3, … (arsip tidak pernah tertimpa).
-          const baseInvoiceId = `#INV-${periodKey.replace("-", "")}-${nomorOf(room)}`;
+          const baseInvoiceId = `#INV-${headKey.replace("-", "")}-${nomorOf(room)}`;
           const idTaken = async (id: string): Promise<boolean> =>
             usedIds.has(id) ||
             existingInvoiceIds.has(id) ||
@@ -935,22 +1004,45 @@ export async function syncMissingRenewInvoices(
               tenantName: opts?.tenantName ?? room.tenant?.name ?? null,
               tenantPhone: opts?.tenantPhone ?? room.tenant?.phone ?? null,
               roomType: room.type,
-              periodLabel: periodLabelFromKey(periodKey),
-              periodKey,
-              dueDate: new Date(yy, mm - 1, 1), // awal periode (kwitansi lunas tak menampilkan ini)
+              periodLabel: multiPeriodLabel,
+              periodKey: headKey,
+              dueDate: new Date(headY, headM - 1, 1), // awal periode (kwitansi lunas tak menampilkan ini)
               status: "lunas",
               dayOffset: null,
               paidAt,
-              total: room.price,
-              lines: { create: [{ label: "Sewa Kamar", amount: room.price }] },
+              ...(isMulti
+                ? {
+                    total: multiTotal,
+                    lines: { create: [{ label: multiLabel, amount: multiTotal }] },
+                  }
+                : {
+                    total: room.price,
+                    lines: { create: [{ label: "Sewa Kamar", amount: room.price }] },
+                  }),
             },
           });
-          invoiceIndex.set(indexKey, { id: invoiceId, status: "lunas", total: room.price });
+          invoiceIndex.set(indexKey, {
+            id: invoiceId,
+            status: "lunas",
+            total: isMulti ? multiTotal : room.price,
+          });
           created += 1;
-          lunasTotalByRoom.set(room.id, (lunasTotalByRoom.get(room.id) ?? 0) + room.price);
+          lunasTotalByRoom.set(
+            room.id,
+            (lunasTotalByRoom.get(room.id) ?? 0) + (isMulti ? multiTotal : room.price),
+          );
+        }
+        if (isMulti) {
+          // Registrasi bulan-bulan yang TERCAKUP kwitansi konsolidasi —
+          // Metode A (entry lain) & Metode B (jaring kontrak) TIDAK boleh
+          // menerbitkan kwitansi tambahan utk bulan yang sudah terbayar ini.
+          const covered = multiCoveredByRoom.get(room.id) ?? new Set<string>();
+          for (const m of months.slice(1)) covered.add(m);
+          multiCoveredByRoom.set(room.id, covered);
         }
         const curLast = lastLunasPeriodByRoom.get(room.id);
-        if (!curLast || periodKey > curLast) lastLunasPeriodByRoom.set(room.id, periodKey);
+        const lastKey = months[months.length - 1];
+        if (!curLast || lastKey > curLast) lastLunasPeriodByRoom.set(room.id, lastKey);
         return true;
       } catch (err) {
         // P2002 = request paralel keburu membuat/melunasi invoice yang sama — bukan gagal
@@ -1077,7 +1169,18 @@ export async function syncMissingRenewInvoices(
 
       // Sanity: cap bulan, anggaran entri, dan tidak melebihi nominal tercatat.
       const capped = months.slice(0, RENEW_BACKFILL_MAX_MONTHS);
-      const targetMonths = capped.slice(0, Math.min(capped.length, remainingOf(entry, room)));
+      // Buang bulan yang sudah TERCAKUP kwitansi konsolidasi multi-bulan yang
+      // diterbitkan run ini (entri lain utk kamar sama tidak boleh mendobel).
+      const coveredSet = multiCoveredByRoom.get(room.id);
+      const uncovered = coveredSet ? capped.filter((m) => !coveredSet.has(m)) : capped;
+      // Hanya bulan yang BENAR-BENAR belum ditagih — invoice lunas/verifikasi
+      // di bulan mana pun tidak boleh tersentuh/ditimpa backfill.
+      const targetMonths = uncovered
+        .filter((m) => {
+          const st = invoiceIndex.get(`${room.id}|${m}`)?.status;
+          return st !== "lunas" && st !== "verifikasi";
+        })
+        .slice(0, Math.min(uncovered.length, remainingOf(entry, room)));
       if (targetMonths.length === 0) continue;
 
       const paidAt = paidAtOf(entry);
@@ -1094,20 +1197,42 @@ export async function syncMissingRenewInvoices(
       const invoiceTenantPhone =
         !descTenantName || sameTenant ? room.tenant?.phone ?? null : null;
 
-      const issued: string[] = [];
-      for (const periodKey of targetMonths) {
-        const ok = await ensureLunasInvoice(room, periodKey, paidAt, {
+      if (targetMonths.length > 1) {
+        // ── KWITANSI KONSOLIDASI MULTI-BULAN ──
+        // Entri kas yang mencatat pembayaran beberapa bulan SEKALIGUS → SATU
+        // kwitansi dgn NOMINAL PENUH yang dibayarkan ("Sewa Kamar (3 Bulan)"
+        // Rp5.100.000, periode rentang siklus "28 Nov 2026 – 27 Feb 2027") —
+        // BUKAN dipotong menjadi kwitansi 1 bulan per bulan sementara label
+        // periodenya tertulis 3 bulan.
+        const ok = await ensureLunasInvoice(room, targetMonths[0], paidAt, {
+          months: targetMonths,
+          total: entry.amount,
           ...(embedded ? { forceId: embedded } : {}),
           tenantName: invoiceTenantName,
           tenantPhone: invoiceTenantPhone,
         });
-        if (ok) issued.push(periodKey);
-      }
-      if (issued.length > 0) {
-        claim(entry.id, issued.length);
-        // Pengayaan deskripsi (atribusi periode hasil inferensi) — token
-        // kanonik agar PASS 1, dedup baca & badge Buku Kas mengenali pasangan.
-        await enrichWithPeriod(entry, issued);
+        if (ok) {
+          claim(entry.id, targetMonths.length);
+          // Pengayaan deskripsi dgn rentang periode yang ditutup kwitansi
+          // konsolidasi (atribusi PASS 2, dedup & badge Buku Kas).
+          await enrichWithPeriod(entry, targetMonths);
+        }
+      } else {
+        const issued: string[] = [];
+        for (const periodKey of targetMonths) {
+          const ok = await ensureLunasInvoice(room, periodKey, paidAt, {
+            ...(embedded ? { forceId: embedded } : {}),
+            tenantName: invoiceTenantName,
+            tenantPhone: invoiceTenantPhone,
+          });
+          if (ok) issued.push(periodKey);
+        }
+        if (issued.length > 0) {
+          claim(entry.id, issued.length);
+          // Pengayaan deskripsi (atribusi periode hasil inferensi) — token
+          // kanonik agar PASS 1, dedup baca & badge Buku Kas mengenali pasangan.
+          await enrichWithPeriod(entry, issued);
+        }
       }
     }
 
@@ -1139,8 +1264,12 @@ export async function syncMissingRenewInvoices(
     for (const room of rooms) {
       if (!room.tenant || room.price <= 0) continue;
       if (isShortCycleRoom(room)) continue; // kwitansi per menginap/minggu — bukan periode bulanan
+      const multiCovered = multiCoveredByRoom.get(room.id);
       for (const periodKey of paidCycleMonthsOf(room)) {
         if (invoiceIndex.get(`${room.id}|${periodKey}`)?.status === "lunas") continue;
+        // Bulan yang sudah tercakup kwitansi konsolidasi multi-bulan run ini —
+        // tidak boleh lahir kwitansi 1 bulan tambahan (anti-dobel kwitansi).
+        if (multiCovered?.has(periodKey)) continue;
         const candidates = (evidenceByRoomMonth.get(`${room.id}|${periodKey}`) ?? [])
           .slice()
           .sort((a, b) => b.dateSort - a.dateSort); // terbaru dulu = "tanggal pembayaran terakhir"

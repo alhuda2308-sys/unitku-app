@@ -432,6 +432,26 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ id, lines }),
     }),
+  /** EDIT KWITANSI — ubah keterangan/rincian, periode sewa, nominal dibayar,
+   *  tanggal diterima, dan biaya tambahan/catatan (boleh potongan negatif).
+   *  Invoice lunas otomatis disinkronkan dgn entri Buku Kas pasangannya
+   *  (cashEntry dikembalikan bila ikut terubah) — kas & kwitansi 100% sama. */
+  updateKwitansi: (
+    id: string,
+    payload: {
+      keterangan?: string;
+      nominal?: number;
+      periodLabel?: string;
+      /** "yyyy-mm-dd" — tanggal diterima/terbit */
+      paidAt?: string;
+      /** Baris biaya tambahan/catatan — menggantikan seluruh baris non-utama */
+      extras?: { label: string; amount: number }[];
+    },
+  ) =>
+    request<{ invoice: ClientInvoice; cashEntry?: ClientCashEntry }>(
+      `/api/invoices/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(payload) },
+    ),
   /** Tandai lunas — server juga mencatat pemasukan ke Buku Kas (cashEntry),
    *  memajukan nextBillingDate satu siklus sewa (billing decoupled) dan
    *  menandai contractExceeded bila tagihan berikutnya melewati akhir
