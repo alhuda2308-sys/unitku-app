@@ -3,7 +3,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // UnitKu — Meta (Facebook) Pixel situs-lebar (dipasang di root layout)
 //
-// - ID Pixel: 1589897592484190 (Meta Ads UnitKu) — konstanta angka, aman
+// - ID Pixel: 1712362277184637 (Meta Ads UnitKu) — konstanta angka, aman
 //   di-inline ke script (tanpa risiko injeksi).
 // - Otomatis `fbq('init')` + event 'PageView' setiap halaman dibuka.
 // - Event lanjutan ('Lead', 'InitiateCheckout', dst.) ditembakkan dari
@@ -18,7 +18,7 @@ import Script from "next/script";
 
 // ID Pixel Meta hanya berisi angka — divalidasi statis agar inline script
 // selalu aman.
-const META_PIXEL_ID = "1589897592484190";
+const META_PIXEL_ID = "1712362277184637";
 
 export function MetaPixel() {
   return (
