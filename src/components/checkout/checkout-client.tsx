@@ -37,7 +37,13 @@
 //   4. Catatan jaminan di bawah tombol.
 //
 // DOCTRINE META PIXEL (akurat, tidak bias — identik dgn modal checkout):
-//   - Pixel menembakkan 'PageView' saja saat halaman dibuka (facebook-pixel).
+//   - Pixel situs-lebar (src/components/meta-pixel.tsx, ID 1712362277184637,
+//     dimuat via root layout) menembakkan 'PageView' saat halaman dibuka —
+//     termasuk /checkout. Komponen pixel env-driven lama SUDAH DIHAPUS agar
+//     tidak ada event dobel / pixel ID lama hidup dari env Vercel basi.
+//   - fbq('trackCustom','ClickCTA_Beli') = sinyal minat — ditembakkan saat
+//     tombol beli DITEKAN dgn form valid (Bayar Otomatis maupun tombol
+//     manual), paritas dgn CTA landing (buy-cta / checkout-cta).
 //   - fbq('track','InitiateCheckout') ditembakkan TEPAT SEKALI per klik
 //     tombol bayar dan HANYA pada dua momen sah: (a) invoice /api/checkout
 //     sukses dibuat — pembeli memasuki checkout Mayar; ATAU (b) tombol
@@ -129,6 +135,15 @@ export function CheckoutClient({
    *  tak bisa menggandakan event. */
   const initiateCheckoutFiredRef = useRef(false);
 
+  /** ClickCTA_Beli (event custom Meta) — sinyal minat saat tombol beli
+   *  DITEKAN dgn form valid (paritas dgn CTA landing). Tanpa guard ref:
+   *  tiap percobaan beli sah = sinyal minat tersendiri; klik ganda "Bayar
+   *  Otomatis" sudah dicegah flag `submitting`. Semua event Meta di halaman
+   *  ini lewat window.fbq yang di-init pixel situs-lebar ID 1712362277184637. */
+  const fireClickCTABeli = () => {
+    window.fbq?.("trackCustom", "ClickCTA_Beli");
+  };
+
   /** InitiateCheckout (standard event Meta) — momen SAH: form pembeli sudah
    *  lengkap & tersimpan (lead di license_leads), checkout benar-benar
    *  dimulai. Ditembakkan maksimal sekali per submit via ref guard. */
@@ -165,8 +180,8 @@ export function CheckoutClient({
   /** Klik tombol sekunder "Pesan Manual via WhatsApp Admin" (label seragam
    *  white-label; tujuan nomor di belakang layar bisa WA mitra saat referral
    *  aktif) — simpan lead dulu (non-blocking), lalu buka WhatsApp.
-   *  Momen sah (b) InitiateCheckout: klik VALID ini = submit form manual →
-   *  event ditembakkan tepat sekali untuk percobaan submit ini. */
+   *  Momen sah (b) InitiateCheckout + sinyal ClickCTA_Beli: klik VALID ini =
+   *  submit form manual → kedua event Meta ditembakkan pada percobaan ini. */
   const handleManualOrder = (event: MouseEvent<HTMLAnchorElement>) => {
     const errors = validateCheckoutBuyer(form);
     if (Object.keys(errors).length > 0) {
@@ -177,8 +192,11 @@ export function CheckoutClient({
       return;
     }
 
-    // Submit manual baru → reset guard, lalu tembak InitiateCheckout sekali
+    // Submit manual baru → reset guard, lalu tembak KEDUA event Meta sekali:
+    // ClickCTA_Beli (sinyal minat — tombol ditekan) + InitiateCheckout
+    // (momen sah (b): submit manual valid → checkout benar-benar dimulai).
     initiateCheckoutFiredRef.current = false;
+    fireClickCTABeli();
     fireInitiateCheckoutOnce();
 
     // Simpan lead SEBELUM membuka WhatsApp — fire-and-forget agar anchor
@@ -221,7 +239,9 @@ export function CheckoutClient({
    *  ke halaman bayar — event ditembakkan tepat sekali. FALLBACK MULUS:
    *  invoice gagal (Mayar 409/timeout/503) → server kirim `fallbackUrl`
    *  (payment link statis + param referral) → redirect otomatis, pembeli
-   *  tidak pernah terhenti di layar error. */
+   *  tidak pernah terhenti di layar error.
+   *  Sinyal ClickCTA_Beli ditembakkan di momen TOMBOL DITEKAN dgn form valid
+   *  — tercatat meski pembuatan invoice Mayar nanti gagal. */
   const handleAutoPay = async () => {
     if (submitting) return;
     // Percobaan submit baru → reset guard
@@ -233,6 +253,11 @@ export function CheckoutClient({
       toast.error("Isi dulu nama dan nomor WhatsApp Anda ya.");
       return;
     }
+
+    // Sinyal minat Meta: tombol "Bayar Otomatis" ditekan dgn form valid
+    // (paritas dgn CTA landing). InitiateCheckout menyusul HANYA saat
+    // checkout benar-benar dimulai (momen sah (a) / fallback).
+    fireClickCTABeli();
 
     setSubmitting(true);
     try {

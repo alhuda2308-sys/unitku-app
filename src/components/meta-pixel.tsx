@@ -9,9 +9,9 @@
 // - Event lanjutan ('Lead', 'InitiateCheckout', dst.) ditembakkan dari
 //   komponen client lain via window.fbq — tipe globalnya ada di
 //   src/types/facebook-pixel.d.ts.
-// - Catatan: halaman /checkout punya komponen pixel terpisah (env-driven,
-//   NEXT_PUBLIC_FACEBOOK_PIXEL_ID) — saat env kosong komponen itu merender
-//   null, sehingga tidak ada event dobel dengan pixel situs-lebar ini.
+// - Catatan: komponen pixel env-driven lama di /checkout sudah DIHAPUS —
+//   pixel inilah satu-satunya sumber PageView/event Meta di seluruh situs
+//   (termasuk /checkout), jadi tidak ada event dobel atau ID lama.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import Script from "next/script";

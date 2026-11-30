@@ -14,10 +14,12 @@
 // kode mati), konsisten dgn validasi yang sama di POST /api/checkout.
 //
 // Tracking:
-//   - Meta Pixel dimuat kondisional via NEXT_PUBLIC_FACEBOOK_PIXEL_ID
-//     (kosong = tanpa pixel, tanpa error — lihat facebook-pixel.tsx).
-//   - Saat pixel aktif: event 'PageView' otomatis; 'InitiateCheckout'
-//     menyusul HANYA saat tombol bayar diklik (lihat checkout-client.tsx).
+//   - Meta Pixel situs-lebar (src/components/meta-pixel.tsx, ID
+//     1712362277184637) dimuat via root layout — 'PageView' otomatis di
+//     /checkout. Komponen pixel env-driven lama DIHAPUS agar tidak ada
+//     event dobel / pixel ID lama hidup dari env Vercel basi.
+//   - Saat tombol bayar / manual diklik (form valid): 'ClickCTA_Beli' +
+//     'InitiateCheckout' menyusul (lihat doctrine di checkout-client.tsx).
 //
 // Alur pembelian (lihat checkout-client.tsx):
 //   Tombol sekunder selalu tampil, targetnya DINAMIS (WHITE-LABEL — label
@@ -39,7 +41,6 @@
 import type { Metadata } from "next";
 
 import { CheckoutClient } from "@/components/checkout/checkout-client";
-import { FacebookPixel } from "@/components/checkout/facebook-pixel";
 import { resolveActiveAffiliate } from "@/lib/affiliate-resolve";
 import { getAffiliateRefServer } from "@/lib/affiliate-server";
 import { normalizeMitraWaNumber } from "@/lib/checkout-validation";
@@ -90,7 +91,6 @@ export default async function CheckoutPage({ searchParams }: CheckoutPageProps) 
 
   return (
     <>
-      <FacebookPixel />
       <CheckoutClient initialRef={initialRef} mitraWa={mitraWa} />
     </>
   );
