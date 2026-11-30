@@ -18,8 +18,10 @@
 //     1712362277184637) dimuat via root layout — 'PageView' otomatis di
 //     /checkout. Komponen pixel env-driven lama DIHAPUS agar tidak ada
 //     event dobel / pixel ID lama hidup dari env Vercel basi.
-//   - Saat tombol bayar / manual diklik (form valid): 'ClickCTA_Beli' +
-//     'InitiateCheckout' menyusul (lihat doctrine di checkout-client.tsx).
+//   - Saat tombol "Bayar Otomatis (QRIS / VA / E-Wallet)" / "Pesan Manual
+//     via WhatsApp Admin" DITEKAN dgn form valid, KEDUA event Meta LANGSUNG
+//     ditembakkan berurutan: 'ClickCTA_Beli' + 'InitiateCheckout' (tanpa
+//     menunggu sukses API — lihat doctrine di checkout-client.tsx).
 //
 // Alur pembelian (lihat checkout-client.tsx):
 //   Tombol sekunder selalu tampil, targetnya DINAMIS (WHITE-LABEL — label

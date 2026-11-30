@@ -36,18 +36,20 @@
 //          fire-and-forget) → wa.me (anchor native, imun pop-up blocker).
 //   4. Catatan jaminan di bawah tombol.
 //
-// DOCTRINE META PIXEL (akurat, tidak bias — identik dgn modal checkout):
+// DOCTRINE META PIXEL (pixel situs-lebar tunggal, permintaan owner):
 //   - Pixel situs-lebar (src/components/meta-pixel.tsx, ID 1712362277184637,
 //     dimuat via root layout) menembakkan 'PageView' saat halaman dibuka —
 //     termasuk /checkout. Komponen pixel env-driven lama SUDAH DIHAPUS agar
 //     tidak ada event dobel / pixel ID lama hidup dari env Vercel basi.
-//   - fbq('trackCustom','ClickCTA_Beli') = sinyal minat — ditembakkan saat
-//     tombol beli DITEKAN dgn form valid (Bayar Otomatis maupun tombol
-//     manual), paritas dgn CTA landing (buy-cta / checkout-cta).
-//   - fbq('track','InitiateCheckout') ditembakkan TEPAT SEKALI per klik
-//     tombol bayar dan HANYA pada dua momen sah: (a) invoice /api/checkout
-//     sukses dibuat — pembeli memasuki checkout Mayar; ATAU (b) tombol
-//     manual (Admin/Mitra) diklik dgn form valid.
+//   - Saat tombol beli DITEKAN dgn form valid ("Bayar Otomatis (QRIS / VA /
+//     E-Wallet)" maupun "Pesan Manual via WhatsApp Admin"), KEDUA event Meta
+//     LANGSUNG ditembakkan berurutan — tanpa menunggu sukses API:
+//       1. fbq('trackCustom','ClickCTA_Beli')  — sinyal minat
+//       2. fbq('track','InitiateCheckout')     — checkout dimulai (payload
+//          value/currency = harga lisensi utk optimasi Meta Ads)
+//     Keduanya TEPAT SEKALI per percobaan submit (guard ref di-reset di awal
+//     tiap percobaan baru); klik dgn form kosong/tidak valid tidak menembak
+//     apa pun (anti-spam). Semua lewat window.fbq → pixel 1712362277184637.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import {
@@ -131,8 +133,9 @@ export function CheckoutClient({
 
   /** Guard anti-dobel: InitiateCheckout TEPAT SEKALI per submit form.
    *  Ref di-reset di awal tiap percobaan submit baru, lalu event hanya
-   *  ditembakkan pada satu titik sah — klik ganda / jalur async beruntun
-   *  tak bisa menggandakan event. */
+   *  ditembakkan pada satu titik sah (momen tombol ditekan dgn form
+   *  valid) — klik ganda / jalur async beruntun tak bisa menggandakan
+   *  event. */
   const initiateCheckoutFiredRef = useRef(false);
 
   /** ClickCTA_Beli (event custom Meta) — sinyal minat saat tombol beli
@@ -144,9 +147,10 @@ export function CheckoutClient({
     window.fbq?.("trackCustom", "ClickCTA_Beli");
   };
 
-  /** InitiateCheckout (standard event Meta) — momen SAH: form pembeli sudah
-   *  lengkap & tersimpan (lead di license_leads), checkout benar-benar
-   *  dimulai. Ditembakkan maksimal sekali per submit via ref guard. */
+  /** InitiateCheckout (standard event Meta) — ditembakkan LANGSUNG saat
+   *  tombol beli ditekan dgn form valid (tanpa menunggu sukses API —
+   *  permintaan owner). Maksimal sekali per percobaan submit via ref guard;
+   *  payload value/currency = harga lisensi utk optimasi Meta Ads. */
   const fireInitiateCheckoutOnce = () => {
     if (initiateCheckoutFiredRef.current) return;
     initiateCheckoutFiredRef.current = true;
@@ -180,8 +184,9 @@ export function CheckoutClient({
   /** Klik tombol sekunder "Pesan Manual via WhatsApp Admin" (label seragam
    *  white-label; tujuan nomor di belakang layar bisa WA mitra saat referral
    *  aktif) — simpan lead dulu (non-blocking), lalu buka WhatsApp.
-   *  Momen sah (b) InitiateCheckout + sinyal ClickCTA_Beli: klik VALID ini =
-   *  submit form manual → kedua event Meta ditembakkan pada percobaan ini. */
+   *  LANGSUNG saat klik VALID: fbq('trackCustom','ClickCTA_Beli') +
+   *  fbq('track','InitiateCheckout') ditembakkan berurutan, masing-masing
+   *  tepat sekali untuk percobaan submit ini. */
   const handleManualOrder = (event: MouseEvent<HTMLAnchorElement>) => {
     const errors = validateCheckoutBuyer(form);
     if (Object.keys(errors).length > 0) {
@@ -192,9 +197,9 @@ export function CheckoutClient({
       return;
     }
 
-    // Submit manual baru → reset guard, lalu tembak KEDUA event Meta sekali:
-    // ClickCTA_Beli (sinyal minat — tombol ditekan) + InitiateCheckout
-    // (momen sah (b): submit manual valid → checkout benar-benar dimulai).
+    // Submit manual baru → reset guard, lalu tembak KEDUA event Meta
+    // LANGSUNG di momen klik valid — masing-masing tepat sekali:
+    // ClickCTA_Beli (sinyal minat) + InitiateCheckout (checkout dimulai).
     initiateCheckoutFiredRef.current = false;
     fireClickCTABeli();
     fireInitiateCheckoutOnce();
@@ -235,13 +240,13 @@ export function CheckoutClient({
    *  internal POST /api/checkout (lead tersimpan di server SEBELUM redirect;
    *  metadata.affiliate_ref dari cookie `unitku_ref` dikirim ke Mayar untuk
    *  atribusi komisi afiliasi via webhook). Form wajib valid (invoice butuh
-   *  Nama + No. WhatsApp). Momen sah (a) InitiateCheckout: sebelum redirect
-   *  ke halaman bayar — event ditembakkan tepat sekali. FALLBACK MULUS:
-   *  invoice gagal (Mayar 409/timeout/503) → server kirim `fallbackUrl`
-   *  (payment link statis + param referral) → redirect otomatis, pembeli
-   *  tidak pernah terhenti di layar error.
-   *  Sinyal ClickCTA_Beli ditembakkan di momen TOMBOL DITEKAN dgn form valid
-   *  — tercatat meski pembuatan invoice Mayar nanti gagal. */
+   *  Nama + No. WhatsApp). LANGSUNG saat tombol ditekan dgn form valid:
+   *  fbq('trackCustom','ClickCTA_Beli') + fbq('track','InitiateCheckout')
+   *  ditembakkan berurutan SEBELUM request API — tetap tercatat meski
+   *  invoice Mayar nanti gagal (permintaan owner, tepat sekali per
+   *  percobaan). FALLBACK MULUS: invoice gagal (Mayar 409/timeout/503) →
+   *  server kirim `fallbackUrl` (payment link statis + param referral) →
+   *  redirect otomatis, pembeli tidak pernah terhenti di layar error. */
   const handleAutoPay = async () => {
     if (submitting) return;
     // Percobaan submit baru → reset guard
@@ -254,10 +259,11 @@ export function CheckoutClient({
       return;
     }
 
-    // Sinyal minat Meta: tombol "Bayar Otomatis" ditekan dgn form valid
-    // (paritas dgn CTA landing). InitiateCheckout menyusul HANYA saat
-    // checkout benar-benar dimulai (momen sah (a) / fallback).
+    // Kedua event Meta LANGSUNG di momen tombol ditekan dgn form valid —
+    // masing-masing tepat sekali per percobaan (guard ref), SEBELUM request
+    // API dimulai sehingga tetap tercatat meski invoice Mayar gagal.
     fireClickCTABeli();
+    fireInitiateCheckoutOnce();
 
     setSubmitting(true);
     try {
@@ -280,7 +286,8 @@ export function CheckoutClient({
       } = await response.json().catch(() => ({}));
 
       if (response.ok && typeof data.paymentUrl === "string") {
-        fireInitiateCheckoutOnce();
+        // InitiateCheckout + ClickCTA_Beli sudah ditembakkan di momen tombol
+        // ditekan (guard ref mencegah dobel) — langsung redirect ke Mayar.
         toast.success("Invoice dibuat — membuka halaman pembayaran…");
         // Redirect tab yang sama: Mayar → kembali ke /payment/success
         window.location.assign(data.paymentUrl);
@@ -291,7 +298,7 @@ export function CheckoutClient({
       // belum aktif) → payment link langsung UnitKu (server sudah menempel
       // query param referral dari cookie `unitku_ref`). Pembeli tetap jalan.
       if (typeof data.fallbackUrl === "string" && data.fallbackUrl) {
-        fireInitiateCheckoutOnce();
+        // Idem — event sudah menyala di momen tekan; langsung fallback.
         toast.info(
           "Checkout otomatis sedang terkendala — membuka pembayaran langsung…",
         );
